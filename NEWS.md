@@ -1,3 +1,17 @@
+# EBSmoothr 0.4.2
+
+## New features
+
+- `flash_greedy_init_smooth()` gains `basis = "wavelet"`, for loadings with
+  jumps or narrow features (e.g. 0/1 loadings) that a few splines cannot
+  follow. It starts from the unrestricted rank-one alternating least squares
+  (flashier's default algorithm, with the function's own seed and starts) and
+  then alternates a wavelet-denoised loading step
+  (`smashr::smash.gaus()` on the least-squares values of the loading, with
+  their standard errors) with the least-squares score step, for up to
+  `wavelet_maxiter = 10` iterations or until the scaled loading changes by at
+  most `wavelet_tol = 1e-3`. Needs the smashr package (Suggests).
+
 # EBSmoothr 0.4.1
 
 ## Breaking changes

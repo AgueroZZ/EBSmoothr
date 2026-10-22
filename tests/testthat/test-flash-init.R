@@ -449,3 +449,114 @@ test_that("flash_greedy() with non-negative scores needs the sign constraint", {
                                                      ebnm_fn = list(prior_L, ebnm::ebnm_point_exponential)))
   expect_equal(fl_free$n_factors, 0)
 })
+
+## basis = "wavelet" --------------------------------------------------------------
+
+# n x p residuals: rank one with a 0/1 step loading, dense, plus noise.
+sim_step <- function(n = 128, p = 40, noise = 2, seed = 1) {
+  set.seed(seed)
+  l <- rep(c(0, 1, 0, 1, 0), c(20, 30, 25, 33, 20))[seq_len(n)]
+  f <- rnorm(p)
+  list(R = outer(l, f) + matrix(rnorm(n * p, 0, noise), n, p), l = l, t = seq_len(n) / n)
+}
+
+test_that("basis = \"wavelet\" with wavelet_maxiter = 0 is the unrestricted rank-one ALS", {
+  skip_if_not_installed("smashr")
+  d <- sim_step(noise = 1)
+  out <- .smooth_init_matrix(d$R, d$t, basis = "wavelet", wavelet_maxiter = 0)
+  expect_identical(out$wavelet_status, "skipped")
+  expect_identical(out$wavelet_iter, 0L)
+  expect_true(is.na(out$n_basis))
+  sv <- svd(d$R)
+  expect_gt(abs(cosine(out$row_values, sv$u[, 1])), 1 - 1e-6)
+  expect_gt(abs(cosine(out$column_values, sv$v[, 1])), 1 - 1e-6)
+})
+
+test_that("basis = \"wavelet\" recovers a step loading better than ns and the unrestricted start", {
+  skip_if_not_installed("smashr")
+  d <- sim_step()
+  wav <- .smooth_init_matrix(d$R, d$t, basis = "wavelet")
+  free <- .smooth_init_matrix(d$R, d$t, basis = "wavelet", wavelet_maxiter = 0)
+  ns <- .smooth_init_matrix(d$R, d$t, basis = "ns")
+  c_wav <- abs(cor(wav$row_values, d$l))
+  expect_gt(c_wav, 0.9)
+  expect_gt(c_wav, abs(cor(free$row_values, d$l)) + 0.1)
+  expect_gt(c_wav, abs(cor(ns$row_values, d$l)) + 0.1)
+  expect_true(wav$wavelet_status %in% c("converged", "maxiter"))
+  expect_gte(wav$wavelet_iter, 1L)
+  expect_lte(wav$wavelet_iter, 10L)
+  # equal norms; the outer product is the reported fit
+  expect_equal(sum(wav$row_values^2), sum(wav$column_values^2), tolerance = 1e-10)
+  expect_equal(wav$rss, sum((d$R - tcrossprod(wav$row_values, wav$column_values))^2),
+               tolerance = 1e-10)
+})
+
+test_that("basis = \"wavelet\" respects sign constraints, and its seed is local", {
+  skip_if_not_installed("smashr")
+  d <- sim_step(noise = 1.5, seed = 2)
+  set.seed(42); before <- runif(1); set.seed(42)
+  out <- .smooth_init_matrix(d$R, d$t, basis = "wavelet", sign_constraints = c(1, 0))
+  expect_identical(runif(1), before)
+  expect_true(all(out$row_values >= 0))
+  expect_gt(cor(out$row_values, d$l), 0.9)
+  expect_identical(.smooth_init_matrix(d$R, d$t, basis = "wavelet", sign_constraints = c(1, 0)), out)
+  neg <- .smooth_init_matrix(-d$R, d$t, basis = "wavelet", sign_constraints = c(-1, 0))
+  expect_true(all(neg$row_values <= 0))
+  fp <- .smooth_init_matrix(d$R, d$t, basis = "wavelet", sign_constraints = c(0, 1))
+  expect_true(all(fp$column_values >= 0))
+})
+
+test_that("basis = \"wavelet\": missing entries, unobserved rows and smooth_dim = 2", {
+  skip_if_not_installed("smashr")
+  d <- sim_step(noise = 1.5, seed = 3)
+  R <- d$R
+  set.seed(5)
+  R[sample(length(R), 0.3 * length(R))] <- NA
+  R[c(10, 60), ] <- NA                            # two rows with no observed entry
+  out <- .smooth_init_matrix(R, d$t, basis = "wavelet", sign_constraints = c(1, 0))
+  expect_true(all(is.finite(out$row_values)))
+  expect_gt(cor(out$row_values, d$l), 0.85)
+  # unobserved rows: linear interpolation between their neighbours
+  l <- out$row_values
+  expect_equal(l[10], (l[9] + l[11]) / 2, tolerance = 1e-10)
+  expect_equal(l[60], (l[59] + l[61]) / 2, tolerance = 1e-10)
+  # placeholders at missing entries are never used
+  R2 <- R; R2[is.na(R2)] <- NA_real_
+  expect_identical(.smooth_init_matrix(R2, d$t, basis = "wavelet", sign_constraints = c(1, 0))$row_values,
+                   out$row_values)
+  # smooth_dim = 2 is the transposed problem
+  out2 <- .smooth_init_matrix(t(R), d$t, smooth_dim = 2, basis = "wavelet", sign_constraints = c(0, 1))
+  expect_equal(out2$column_values, out$row_values, tolerance = 1e-10)
+  expect_equal(out2$row_values, out$column_values, tolerance = 1e-10)
+  # unsorted coordinates: the result follows the rows (up to the ALS tolerance, since the
+  # random starts are drawn per row position)
+  perm <- sample(nrow(R))
+  outp <- .smooth_init_matrix(R[perm, ], d$t[perm], basis = "wavelet", sign_constraints = c(1, 0))
+  expect_equal(outp$row_values, out$row_values[perm], tolerance = 1e-5)
+})
+
+test_that("basis = \"wavelet\": invalid arguments and all-zero residuals", {
+  skip_if_not_installed("smashr")
+  d <- sim_step()
+  expect_error(.smooth_init_matrix(d$R, d$t, basis = "wavelet", wavelet_maxiter = -1), "wavelet_maxiter")
+  expect_error(.smooth_init_matrix(d$R, d$t, basis = "wavelet", wavelet_tol = NA), "wavelet_tol")
+  z <- .smooth_init_matrix(0 * d$R, d$t, basis = "wavelet")
+  expect_true(all(z$row_values == 0) && all(z$column_values == 0))
+})
+
+test_that("flash_greedy() with the wavelet initialization recovers a 0/1 loading", {
+  skip_if_not_installed("smashr")
+  skip_if_not_installed("flashier")
+  d <- sim_step(n = 200, p = 40, noise = 2.5, seed = 4)
+  l <- rep(c(0, 1, 0, 1, 0, 1), c(30, 40, 25, 50, 35, 20))
+  set.seed(4)
+  Y <- outer(l, rnorm(40)) + matrix(rnorm(200 * 40, 0, 2.5), 200, 40)
+  tt <- seq_len(200) / 200
+  init <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "wavelet", sign_constraints = c(1, 0))
+  fl <- flashier::flash_init(Y, var_type = 0)
+  fl <- flashier::flash_set_verbose(fl, 0)
+  fl <- flashier::flash_greedy(fl, Kmax = 2, init_fn = init,
+                               ebnm_fn = list(ebnm_binary_markov, ebnm::ebnm_normal))
+  expect_equal(fl$n_factors, 1)
+  expect_gt(cor(fl$L_pm[, 1], l), 0.95)
+})

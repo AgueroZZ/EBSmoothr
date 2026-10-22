@@ -36,6 +36,23 @@
 #' * `"constant"`: \eqn{\ell = 1}. This is solved in closed form: \eqn{f_j} is the
 #'   mean of the observed residuals of column \eqn{j}. `nstarts`, `maxiter`, `tol` and
 #'   `seed` are not used.
+#' * `"wavelet"`: not a fixed basis. It first runs the alternating least squares below
+#'   with \eqn{\ell} unrestricted (flashier's default algorithm, with `nstarts`,
+#'   `maxiter`, `tol` and `seed`), then refines it for up to `wavelet_maxiter`
+#'   iterations: \eqn{\ell} is replaced by the wavelet denoising
+#'   ([smashr::smash.gaus()]: Haar, translation invariant, empirical Bayes shrinkage
+#'   of the wavelet coefficients at each resolution level) of its least-squares values
+#'   \eqn{x_i = \sum_{j \in \Omega_i} f_j R_{ij} / w_i}, with standard errors
+#'   \eqn{\hat\sigma / \sqrt{w_i}}, \eqn{w_i = \sum_{j \in \Omega_i} f_j^2} and
+#'   \eqn{\hat\sigma^2} the mean squared residual of the current fit, and then
+#'   \eqn{f} by the least-squares step. It stops when the largest change of
+#'   \eqn{\ell / \max_i |\ell_i|} is at most `wavelet_tol`. Suited to curves with jumps
+#'   or narrow features (e.g. 0/1 loadings) that a few splines cannot follow. The
+#'   denoising step is not a least-squares step, so the RSS is not monotone, and it
+#'   uses only the order of `x` (equal spacing is assumed); rows of the smooth
+#'   dimension with no observed entry are left out of it and get \eqn{\ell} by linear
+#'   interpolation in `x`. Each iteration costs one [smashr::smash.gaus()] call (about
+#'   0.1-0.3 s for a few hundred rows). Needs the smashr package. `df` is not used.
 #'
 #' The basis only restricts the starting values. Once they are returned, flashier
 #' updates the factor with the priors in `ebnm_fn` as usual, and the fitted curve is
@@ -104,7 +121,7 @@
 #'   the same order. Values may be unsorted and repeated.
 #' @param smooth_dim `1` (default) to restrict the loadings (rows of the data), `2` to
 #'   restrict the factors (columns).
-#' @param basis `"ns"` (default), `"linear"` or `"constant"`; see Details.
+#' @param basis `"ns"` (default), `"linear"`, `"constant"` or `"wavelet"`; see Details.
 #' @param df For `basis = "ns"`: number of basis functions, including the constant.
 #'   An integer of at least 2 and at most the number of distinct values of `x`
 #'   (`df = 2` is the linear space). Not used by the other bases.
@@ -119,6 +136,10 @@
 #'   Details.
 #' @param seed Random seed for the starts. The caller's random number stream is
 #'   restored afterwards. `NULL` draws the starts from the current stream instead.
+#' @param wavelet_maxiter For `basis = "wavelet"`: maximum number of wavelet refinement
+#'   iterations (`0` returns the unrestricted least-squares start).
+#' @param wavelet_tol For `basis = "wavelet"`: tolerance on the largest change of the
+#'   smooth vector scaled to maximum absolute value 1.
 #'
 #' @return A list of two vectors, as `init_fn` must return: the starting values for
 #'   the rows (length `nrow` of the data) and for the columns (length `ncol`). Their
@@ -151,6 +172,10 @@
 #'   init_lin <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "linear")
 #'   # A constant curve (closed form, no iterations):
 #'   init_const <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "constant")
+#'   # Wavelet-denoised start, for curves with jumps (needs smashr):
+#'   if (requireNamespace("smashr", quietly = TRUE)) {
+#'     init_wav <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "wavelet")
+#'   }
 #'
 #'   # Non-negative scores (semi-NMF): pass the constraint that flashier would give
 #'   # its own default initialization, here c(0, 1) (rows free, columns >= 0):
@@ -168,9 +193,10 @@
 #' }
 #' @export
 flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
-                                     basis = c("ns", "constant", "linear"), df = 4L,
+                                     basis = c("ns", "constant", "linear", "wavelet"), df = 4L,
                                      nstarts = 10L, maxiter = 100L, tol = 1e-6,
-                                     sign_constraints = NULL, seed = 666L) {
+                                     sign_constraints = NULL, seed = 666L,
+                                     wavelet_maxiter = 10L, wavelet_tol = 1e-3) {
   basis <- match.arg(basis)
   if (!inherits(flash, c("flash_fit", "flash"))) {
     stop("`flash` must be the flash_fit object that flashier passes to `init_fn`.",
@@ -188,7 +214,8 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
   out <- .smooth_init_matrix(stats::residuals(flash), x, smooth_dim = smooth_dim,
                              basis = basis, df = df, nstarts = nstarts,
                              maxiter = maxiter, tol = tol,
-                             sign_constraints = sign_constraints, seed = seed)
+                             sign_constraints = sign_constraints, seed = seed,
+                             wavelet_maxiter = wavelet_maxiter, wavelet_tol = wavelet_tol)
   list(out$row_values, out$column_values)
 }
 
@@ -251,6 +278,9 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
   v
 }
 
+# l = Q a, or l = a when Q is NULL (unrestricted vector, as in flashier's default init).
+.smooth_init_qa <- function(Q, a) if (is.null(Q)) as.numeric(a) else as.numeric(Q %*% a)
+
 # Basis coefficients given the scores: minimizes sum_(i,j) observed (R_ij - f_j Q_i a)^2.
 # Row i enters with weight w_i = sum_j Z_ij f_j^2 and response b_i / w_i, where
 # b_i = sum_j Z_ij f_j R_ij; rows with w_i = 0 carry no information. The small
@@ -259,6 +289,12 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
   w <- as.numeric(Zn %*% f^2)
   b <- as.numeric(R %*% f)
   rows <- w > 0
+  if (is.null(Q)) {
+    # identity basis: the problem is separable, a_i = b_i / w_i (0 for rows with w_i = 0)
+    a <- numeric(length(w))
+    a[rows] <- b[rows] / w[rows]
+    return(a)
+  }
   sw <- sqrt(w[rows])
   A <- sw * Q[rows, , drop = FALSE]
   y <- b[rows] / sw
@@ -269,7 +305,7 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
 }
 
 # Rank-one alternating least squares with l = Q a, from the starting directions in
-# the columns of A0. Q has orthonormal columns, so |l| = |a|. Values of R at the
+# the columns of A0. Q has orthonormal columns, so |l| = |a|; Q = NULL is the identity. Values of R at the
 # missing entries (!Z) are placeholders and are never used. sign_l and sign_f (-1, 0
 # or 1) constrain the sign of l and f: f is clipped in every f-step (exact), l = Q a is
 # clipped after every alpha-step (not exact: the RSS can then increase).
@@ -283,7 +319,7 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
   tiny <- 100 * .Machine$double.eps * tss
   starts <- vector("list", ncol(A0))
   for (s in seq_len(ncol(A0))) {
-    l <- as.numeric(Q %*% (A0[, s] / sqrt(sum(A0[, s]^2))))
+    l <- .smooth_init_qa(Q, A0[, s] / sqrt(sum(A0[, s]^2)))
     if (sign_l != 0) {
       # flip the start to the constrained sign where its largest entry is, then clip
       if (sign_l * l[which.max(abs(l))] < 0) l <- -l
@@ -312,7 +348,7 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
         status <- "numerical"
         break
       }
-      l <- .smooth_init_clip(as.numeric(Q %*% (a / na)), sign_l)
+      l <- .smooth_init_clip(.smooth_init_qa(Q, a / na), sign_l)
       if (!any(l != 0)) {
         status <- "numerical"
         break
@@ -358,6 +394,61 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
        iter = 0L, status = if (all(f == 0)) "zero" else "exact", starts = NULL)
 }
 
+# basis = "wavelet": from the unrestricted rank-one ALS fit (l, f), alternate
+#   l <- clip(smash(x, sd), sign_l),  x_i = sum_j Z_ij f_j R_ij / w_i,  sd_i = sigma_hat / sqrt(w_i),
+#        w_i = sum_j Z_ij f_j^2   (x_i is the least-squares value of l_i given f, sd_i its standard error)
+#   f <- f-step(l)
+# smashr::smash.gaus() (Haar, translation invariant, ash shrinkage per resolution level) runs on the
+# rows with w_i > 0 in the order of x (it assumes equal spacing and uses only that order); rows with
+# w_i = 0 get l by linear interpolation in x. sigma_hat^2 is the mean squared residual of the current
+# rank-one fit on the observed entries. The smash step is not a least-squares step, so the RSS is not
+# monotone; the last iterate is returned. Stops when the largest change of l / max|l| is at most tol
+# (status "converged") or after maxiter iterations ("maxiter"); "numerical", "exact" and
+# "too_few_rows" keep the previous iterate.
+.smooth_init_wavelet <- function(R, Z, x, l, f, maxiter, tol, sign_l = 0, sign_f = 0) {
+  R[!Z] <- 0
+  Zn <- Z * 1
+  ord <- order(x)
+  status <- "maxiter"
+  it <- 0L
+  while (it < maxiter) {
+    w <- as.numeric(Zn %*% f^2)
+    b <- as.numeric(R %*% f)
+    o <- ord[w[ord] > 0]
+    if (length(o) < 4L) {
+      status <- "too_few_rows"
+      break
+    }
+    sig <- sqrt(sum(Zn * (R - tcrossprod(l, f))^2) / sum(Zn))
+    if (!is.finite(sig) || sig <= 0) {
+      status <- "exact"   # the rank-one fit is exact: nothing to denoise
+      break
+    }
+    it <- it + 1L
+    sm <- smashr::smash.gaus(b[o] / w[o], sigma = sig / sqrt(w[o]))
+    l_new <- numeric(length(l))
+    l_new[o] <- sm
+    miss <- setdiff(seq_along(l), o)
+    if (length(miss)) {
+      l_new[miss] <- stats::approx(x[o], sm, xout = x[miss], rule = 2, ties = mean)$y
+    }
+    l_new <- .smooth_init_clip(l_new, sign_l)
+    f_new <- if (all(is.finite(l_new)) && any(l_new != 0)) .smooth_init_fstep(R, Zn, l_new, sign_f)
+    if (is.null(f_new) || all(f_new == 0)) {
+      status <- "numerical"
+      break
+    }
+    chg <- max(abs(l_new / max(abs(l_new)) - l / max(abs(l))))
+    l <- l_new
+    f <- f_new
+    if (chg <= tol) {
+      status <- "converged"
+      break
+    }
+  }
+  list(l = l, f = f, rss = sum(Zn * (R - tcrossprod(l, f))^2), iter = it, status = status)
+}
+
 # Draw the random starting directions under a local seed; the caller's RNG state is
 # restored afterwards.
 .smooth_init_starts <- function(q, nstarts, seed) {
@@ -378,10 +469,13 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
 # RSS of the rank-one fit and the total sum of squares (tss), and, for the best
 # start, its iterations and status ("converged", "maxiter", "rss_increase",
 # "numerical", "zero" = every score exactly zero, e.g. all-zero residuals, "exact" =
-# constant basis); starts has one row per start.
-.smooth_init_matrix <- function(R, x, smooth_dim = 1L, basis = c("ns", "constant", "linear"),
+# constant basis); starts has one row per start. For basis = "wavelet", iter/status/starts
+# describe the unrestricted ALS start and wavelet_iter/wavelet_status the smash refinement.
+.smooth_init_matrix <- function(R, x, smooth_dim = 1L,
+                                basis = c("ns", "constant", "linear", "wavelet"),
                                 df = 4L, nstarts = 10L, maxiter = 100L, tol = 1e-6,
-                                sign_constraints = NULL, seed = 666L) {
+                                sign_constraints = NULL, seed = 666L,
+                                wavelet_maxiter = 10L, wavelet_tol = 1e-3) {
   basis <- match.arg(basis)
   if (!is.matrix(R) || !is.numeric(R)) {
     stop(sprintf(paste0("The residuals must be an ordinary numeric matrix (got class \"%s\"); ",
@@ -413,17 +507,38 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
   if (!is.null(seed) && (!is.numeric(seed) || length(seed) != 1L || !is.finite(seed))) {
     stop("`seed` must be NULL or a single number.", call. = FALSE)
   }
+  if (basis == "wavelet") {
+    if (!requireNamespace("smashr", quietly = TRUE)) {
+      stop("basis = \"wavelet\" needs the smashr package: install.packages(\"smashr\").", call. = FALSE)
+    }
+    wavelet_maxiter <- .smooth_init_count(wavelet_maxiter, "wavelet_maxiter", 0L)
+    if (!is.numeric(wavelet_tol) || length(wavelet_tol) != 1L || !is.finite(wavelet_tol) ||
+        wavelet_tol < 0) {
+      stop("`wavelet_tol` must be a non-negative number.", call. = FALSE)
+    }
+  }
   storage.mode(R) <- "double"
   Z <- !is.na(R)
   if (!any(Z)) stop("The residual matrix has no observed entries.", call. = FALSE)
   if (any(!is.finite(R[Z]))) stop("The observed residuals must be finite.", call. = FALSE)
 
-  B <- .smooth_init_basis(as.numeric(x), basis, df)
+  B <- if (basis == "wavelet") NULL else .smooth_init_basis(as.numeric(x), basis, df)
   fit <- if (basis == "constant") {
     .smooth_init_constant(R, Z, sign_l, sign_f)
   } else if (all(R[Z] == 0)) {
     list(l = rep(0, nrow(R)), f = rep(0, ncol(R)), rss = 0, tss = 0, iter = 0L,
          status = "zero", starts = NULL)
+  } else if (basis == "wavelet") {
+    st <- .smooth_init_als(R, Z, NULL, .smooth_init_starts(nrow(R), nstarts, seed), maxiter, tol,
+                           sign_l, sign_f)
+    if (all(st$f == 0) || wavelet_maxiter == 0L) {
+      c(st, list(wavelet_iter = 0L, wavelet_status = "skipped"))
+    } else {
+      wv <- .smooth_init_wavelet(R, Z, as.numeric(x), st$l, st$f, wavelet_maxiter, wavelet_tol,
+                                 sign_l, sign_f)
+      list(l = wv$l, f = wv$f, rss = wv$rss, tss = st$tss, iter = st$iter, status = st$status,
+           starts = st$starts, wavelet_iter = wv$iter, wavelet_status = wv$status)
+    }
   } else {
     Q <- qr.Q(qr(B))
     .smooth_init_als(R, Z, Q, .smooth_init_starts(ncol(Q), nstarts, seed), maxiter, tol,
@@ -449,5 +564,6 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
        column_values = if (smooth_dim == 1) f else l,
        smooth_values = l, other_values = f, rss = fit$rss, tss = fit$tss,
        iter = fit$iter, status = fit$status, starts = fit$starts,
-       basis = basis, n_basis = ncol(B))
+       wavelet_iter = fit$wavelet_iter, wavelet_status = fit$wavelet_status,
+       basis = basis, n_basis = if (is.null(B)) NA_integer_ else ncol(B))
 }

@@ -8,13 +8,15 @@ flash_greedy_init_smooth(
   flash,
   x,
   smooth_dim = 1L,
-  basis = c("ns", "constant", "linear"),
+  basis = c("ns", "constant", "linear", "wavelet"),
   df = 4L,
   nstarts = 10L,
   maxiter = 100L,
   tol = 1e-06,
   sign_constraints = NULL,
-  seed = 666L
+  seed = 666L,
+  wavelet_maxiter = 10L,
+  wavelet_tol = 0.001
 )
 }
 \arguments{
@@ -28,7 +30,7 @@ the same order. Values may be unsorted and repeated.}
 \item{smooth_dim}{\code{1} (default) to restrict the loadings (rows of the data), \code{2} to
 restrict the factors (columns).}
 
-\item{basis}{\code{"ns"} (default), \code{"linear"} or \code{"constant"}; see Details.}
+\item{basis}{\code{"ns"} (default), \code{"linear"}, \code{"constant"} or \code{"wavelet"}; see Details.}
 
 \item{df}{For \code{basis = "ns"}: number of basis functions, including the constant.
 An integer of at least 2 and at most the number of distinct values of \code{x}
@@ -49,6 +51,12 @@ Details.}
 
 \item{seed}{Random seed for the starts. The caller's random number stream is
 restored afterwards. \code{NULL} draws the starts from the current stream instead.}
+
+\item{wavelet_maxiter}{For \code{basis = "wavelet"}: maximum number of wavelet refinement
+iterations (\code{0} returns the unrestricted least-squares start).}
+
+\item{wavelet_tol}{For \code{basis = "wavelet"}: tolerance on the largest change of the
+smooth vector scaled to maximum absolute value 1.}
 }
 \value{
 A list of two vectors, as \code{init_fn} must return: the starting values for
@@ -91,6 +99,23 @@ order of \code{x} or on how often a value is repeated.
 \item \code{"constant"}: \eqn{\ell = 1}. This is solved in closed form: \eqn{f_j} is the
 mean of the observed residuals of column \eqn{j}. \code{nstarts}, \code{maxiter}, \code{tol} and
 \code{seed} are not used.
+\item \code{"wavelet"}: not a fixed basis. It first runs the alternating least squares below
+with \eqn{\ell} unrestricted (flashier's default algorithm, with \code{nstarts},
+\code{maxiter}, \code{tol} and \code{seed}), then refines it for up to \code{wavelet_maxiter}
+iterations: \eqn{\ell} is replaced by the wavelet denoising
+(\code{\link[smashr:smash.gaus]{smashr::smash.gaus()}}: Haar, translation invariant, empirical Bayes shrinkage
+of the wavelet coefficients at each resolution level) of its least-squares values
+\eqn{x_i = \sum_{j \in \Omega_i} f_j R_{ij} / w_i}, with standard errors
+\eqn{\hat\sigma / \sqrt{w_i}}, \eqn{w_i = \sum_{j \in \Omega_i} f_j^2} and
+\eqn{\hat\sigma^2} the mean squared residual of the current fit, and then
+\eqn{f} by the least-squares step. It stops when the largest change of
+\eqn{\ell / \max_i |\ell_i|} is at most \code{wavelet_tol}. Suited to curves with jumps
+or narrow features (e.g. 0/1 loadings) that a few splines cannot follow. The
+denoising step is not a least-squares step, so the RSS is not monotone, and it
+uses only the order of \code{x} (equal spacing is assumed); rows of the smooth
+dimension with no observed entry are left out of it and get \eqn{\ell} by linear
+interpolation in \code{x}. Each iteration costs one \code{\link[smashr:smash.gaus]{smashr::smash.gaus()}} call (about
+0.1-0.3 s for a few hundred rows). Needs the smashr package. \code{df} is not used.
 }
 
 The basis only restricts the starting values. Once they are returned, flashier
@@ -174,6 +199,10 @@ if (requireNamespace("flashier", quietly = TRUE)) {
   init_lin <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "linear")
   # A constant curve (closed form, no iterations):
   init_const <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "constant")
+  # Wavelet-denoised start, for curves with jumps (needs smashr):
+  if (requireNamespace("smashr", quietly = TRUE)) {
+    init_wav <- function(f) flash_greedy_init_smooth(f, x = tt, basis = "wavelet")
+  }
 
   # Non-negative scores (semi-NMF): pass the constraint that flashier would give
   # its own default initialization, here c(0, 1) (rows free, columns >= 0):
