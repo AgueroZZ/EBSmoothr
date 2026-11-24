@@ -47,10 +47,9 @@ A data frame with the location(s), \code{mean}, \code{sd}, \code{lower} and \cod
 \description{
 Given an L-GP or Matern smoother fitted at a set of observed locations, returns the
 posterior mean, standard deviation and a pointwise credible interval of the smooth
-function at any other locations. The fitted hyperparameters are kept fixed
-(empirical Bayes plug-in), and the prior's fixed effects (Matern intercept, L-GP
-global polynomial) are included: fixed at their fitted value under empirical Bayes,
-integrated over otherwise.
+function at any other locations. The fitted hyperparameters and prior fixed effects
+(Matern intercept, L-GP global polynomial) are kept fixed at their fitted/fixed
+values (\code{g$beta}).
 
 Two methods are available:
 \describe{

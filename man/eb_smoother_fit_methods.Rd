@@ -14,32 +14,16 @@
 \method{print}{summary.eb_smoother_fit}(x, ...)
 }
 \arguments{
-\item{x}{For \code{print()}, an \code{eb_smoother_fit} object or a
-\code{summary.eb_smoother_fit} object.}
+\item{x}{An \code{eb_smoother_fit} or \code{summary.eb_smoother_fit} object.}
 
 \item{...}{Currently unused.}
 
 \item{object}{An \code{eb_smoother_fit} object returned by \code{\link[=eb_smoother]{eb_smoother()}}.}
 }
 \value{
-\code{print.eb_smoother_fit()} and \code{print.summary.eb_smoother_fit()} return their
-input invisibly.
-
-\code{summary.eb_smoother_fit()} returns an object of class
-\code{c("summary.eb_smoother_fit", "list")} containing the fitted model metadata,
-compact posterior summaries, and any stored backend diagnostics.
+Input object invisibly for \code{print()} methods; a list of class
+\code{"summary.eb_smoother_fit"} for \code{summary()}.
 }
 \description{
-\code{print()} shows a compact one-screen overview of an \code{eb_smoother_fit}.
-\code{summary()} reorganizes the stored fit contents into a richer summary object
-without recomputing expensive quantities.
-}
-\examples{
-loc <- seq(0, 1, length.out = 30)
-x <- sin(2 * pi * loc) + rnorm(length(loc), sd = 0.1)
-
-fit <- eb_smoother(x, s = 0.1, family = "matern", locations = loc)
-fit
-summary(fit)
-
+Compact print and summary methods for objects returned by \code{\link[=eb_smoother]{eb_smoother()}}.
 }

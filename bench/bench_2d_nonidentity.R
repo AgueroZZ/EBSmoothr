@@ -57,10 +57,10 @@ for (size in list(c(15L, 15L), c(22L, 22L), c(35L, 35L))) {
       function() fn_pql(prob$x, prob$s)
     )
 
-    fn_lf <- ebnm_Matern_generator(setup = setup, link = link, backend = "laplace_fisher")
-    results[[paste0(key, "_laplace_fisher")]] <- run_case(
-      paste0(key, " laplace_fisher"),
-      function() fn_lf(prob$x, prob$s)
+    fn_lap <- ebnm_Matern_generator(setup = setup, link = link, backend = "laplace")
+    results[[paste0(key, "_laplace")]] <- run_case(
+      paste0(key, " laplace"),
+      function() fn_lap(prob$x, prob$s)
     )
   }
 }

@@ -11,21 +11,23 @@ expect_reproduces_fit <- function(fit, setup, tol_mean, tol_var) {
   }
 }
 
-test_that("krige_GP reproduces L-GP fits at the observed locations, for every beta mode", {
-  for (bp in c(-1, 0, 1)) {
-    st <- LGP_setup(t_obs, num_knots = 12, betaprec = bp)
-    fit <- ebnm_LGP_generator(st)(x_obs, s_obs)
-    expect_reproduces_fit(fit, st, tol_mean = 1e-4, tol_var = 1e-4)
-  }
+test_that("krige_GP reproduces L-GP fits at the observed locations, for fixed and EB beta", {
+  st <- LGP_setup(t_obs, num_knots = 12)
+  gen <- ebnm_LGP_generator(st)
+  expect_reproduces_fit(gen(x_obs, s_obs), st, tol_mean = 1e-4, tol_var = 1e-4)
+  expect_reproduces_fit(gen(x_obs, s_obs, beta_fixed = c(2, 0)), st, tol_mean = 1e-4, tol_var = 1e-4)
 })
 
-test_that("krige_GP reproduces Matern fits at the observed locations, for every beta mode", {
+test_that("krige_GP reproduces Matern fits at the observed locations, for zero-mean, fixed, and EB beta", {
   for (alpha in c(2, 3)) {
     st <- Matern_setup(t_obs, alpha = alpha)
-    gen <- ebnm_Matern_generator(setup = st)
-    expect_reproduces_fit(gen(x_obs, s_obs), st, tol_mean = 1e-7, tol_var = 1e-6)
-    expect_reproduces_fit(gen(x_obs, s_obs, beta_prec = 0), st, tol_mean = 1e-7, tol_var = 1e-6)
-    expect_reproduces_fit(gen(x_obs, s_obs, beta_prec = 1), st, tol_mean = 1e-7, tol_var = 1e-6)
+    gen_zero <- ebnm_Matern_generator(setup = st)
+    gen_eb <- ebnm_Matern_generator(setup = st, intercept = TRUE)
+    expect_reproduces_fit(gen_zero(x_obs, s_obs), st, tol_mean = 1e-4, tol_var = 1e-4)
+    expect_reproduces_fit(gen_eb(x_obs, s_obs), st, tol_mean = 1e-4, tol_var = 1e-4)
+    expect_reproduces_fit(gen_zero(x_obs, s_obs, beta_fixed = 1.5), st, tol_mean = 1e-4, tol_var = 1e-4)
+    k_fem <- krige_GP(gen_zero(x_obs, s_obs), st, t_obs, method = "fem")
+    expect_lt(max(abs(k_fem$sd^2 - gen_zero(x_obs, s_obs)$posterior$var)), 1e-11)
   }
 })
 

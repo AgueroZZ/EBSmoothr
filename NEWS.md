@@ -1,3 +1,44 @@
+# EBSmoothr 0.5.0
+
+Major refactor, dependency cleanup, and tighter defaults.
+
+## Breaking changes
+
+- Removed obsolete `INLA` and `inlabru` backends (`backend = "inla"`,
+  `"inla_pc"`, `"inlabru"`), `INLA::inla.qinv` selected-inverse calls,
+  `Additional_repositories`, and `INLA`/`inlabru` from `Suggests`.
+- Removed `LaplacesDemon` from `Imports`; posterior sampling now draws
+  directly from the cached sparse CHOLMOD Cholesky precision factor.
+- Removed PC-prior regularization (`pc.penalty`) across Matern, L-GP, and TMB.
+- Removed random/flat priors on fixed effects (`beta_prec`, `betaprec >= 0`).
+  Only two `beta` modes remain: `"fixed"` and `"empirical_bayes"`.
+  `LGP_setup()` now defaults to `betaprec = -1` (empirical-Bayes `beta`) and
+  errors cleanly on `betaprec >= 0`.
+- For Matern smoothers (`ebnm_Matern_generator()`, `eb_smoother(family = "matern")`),
+  the default across all links (`identity`, `softplus`, `log`) is now a zero-mean
+  prior (`intercept = FALSE`, i.e., `beta = 0` fixed). Pass `intercept = TRUE`
+  to estimate the scalar intercept by empirical Bayes, or `beta_fixed` to fix
+  it to a custom value.
+- Supported links are now `c("identity", "softplus", "log")` only (`"logit"`
+  and `"probit"` removed). Matern backends are `c("auto", "exact", "fisher_pql", "laplace")`
+  only (`"laplace_fisher"`, `"laplace_r"`, and `"laplace_tmb"` removed).
+- Removed `Constant()`, point-mass reference wrappers, `matern_objective_breakdown()`,
+  `spatial_scores()`, `spatial_scores_permutation()`, `spatial_select()`, and
+  dead 0.3.x log-space binary Markov helpers. Replaced the monolithic
+  `eb_smoother()` implementation with a lightweight wrapper delegating to the
+  `ebnm` generators (or learning one common noise SD when `s = NULL`).
+
+## Improvements
+
+- `ebnm_LGP_generator()` with `link = "identity"` (and `eb_smoother(family = "lgp", link = "identity")`)
+  now uses an exact closed-form Gaussian solver with internal scale
+  normalization, profiled generalized least squares for `beta`, analytical
+  marginal-likelihood gradient wrt `theta`, and dense Cholesky conditional
+  inference/sampling without TMB `MakeADFun` or iterative Step B optimization.
+- Matern `fisher_pql` now defaults to `pql_inner_iter = 20L` (early-stopping at
+  `max|delta_eta| <= 1e-4`) and threads `range_max` into its internal exact
+  Gaussian Step A subproblems.
+
 # EBSmoothr 0.4.2
 
 ## New features

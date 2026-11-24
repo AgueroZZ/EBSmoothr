@@ -244,9 +244,8 @@
   if (identical(info$type, "Matern")) matrix(1, nrow(info$A_obs), 1) else info$X_obs
 }
 
-## Gaussian posterior of the representation (identity link, exact). beta is fixed at
-## g$beta when g$beta_prec is NULL (empirical Bayes / fixed), otherwise integrated
-## with a N(0, 1 / beta_prec) prior (beta_prec = 0: flat).
+## Gaussian posterior of the representation (identity link, exact). `beta` is fixed
+## at `g$beta` (defaulting to 0 if NULL).
 .krige_latent_posterior <- function(x, s, g, info) {
   Ao <- info$A_obs
   Xo <- .krige_fixed_design_obs(info)
@@ -258,26 +257,15 @@
   q <- ncol(Ao)
   pX <- ncol(Xo)
   w <- 1 / s^2
-  integrated <- !is.null(g$beta_prec)
-  if (integrated) {
-    D <- cbind(Ao, Xo)
-    Qprior <- rbind(cbind(Q0, matrix(0, q, pX)),
-                    cbind(matrix(0, pX, q), diag(as.numeric(g$beta_prec), pX)))
-    y <- as.numeric(x)
-    beta_fixed <- NULL
-  } else {
-    D <- Ao
-    Qprior <- Q0
-    beta_fixed <- as.numeric(g$beta)
-    if (length(beta_fixed) != pX) stop("`g$beta` must have length ", pX, ".", call. = FALSE)
-    y <- as.numeric(x - Xo %*% beta_fixed)
-  }
-  Qpost <- Qprior + crossprod(D, w * D)
+  beta_fixed <- if (is.null(g$beta)) rep(0, pX) else as.numeric(g$beta)
+  if (length(beta_fixed) != pX) stop("`g$beta` must have length ", pX, ".", call. = FALSE)
+  y <- as.numeric(x - Xo %*% beta_fixed)
+  Qpost <- Q0 + crossprod(Ao, w * Ao)
   Qpost <- (Qpost + t(Qpost)) / 2
   R <- chol(Qpost)
   Sigma <- chol2inv(R)
-  mean <- as.numeric(Sigma %*% crossprod(D, w * y))
-  list(mean = mean, Sigma = Sigma, q = q, pX = pX, integrated = integrated, beta_fixed = beta_fixed)
+  mean <- as.numeric(Sigma %*% crossprod(Ao, w * y))
+  list(mean = mean, Sigma = Sigma, q = q, pX = pX, beta_fixed = beta_fixed)
 }
 
 ## pseudo-inverse of a symmetric PSD matrix (drops directions with zero prior variance,
@@ -331,10 +319,9 @@
 #' @description
 #' Given an L-GP or Matern smoother fitted at a set of observed locations, returns the
 #' posterior mean, standard deviation and a pointwise credible interval of the smooth
-#' function at any other locations. The fitted hyperparameters are kept fixed
-#' (empirical Bayes plug-in), and the prior's fixed effects (Matern intercept, L-GP
-#' global polynomial) are included: fixed at their fitted value under empirical Bayes,
-#' integrated over otherwise.
+#' function at any other locations. The fitted hyperparameters and prior fixed effects
+#' (Matern intercept, L-GP global polynomial) are kept fixed at their fitted/fixed
+#' values (`g$beta`).
 #'
 #' Two methods are available:
 #' \describe{
@@ -404,13 +391,8 @@ krige_GP <- function(fit, setup, new_locations, method = c("analytical", "fem"),
     Mg <- cond$C %*% info$A_obs       # g(t*) = C A_obs u + independent conditional noise
     Kc <- cond$Kc
   }
-  if (post$integrated) {
-    M <- cbind(Mg, des$X)
-    mean <- as.numeric(M %*% post$mean)
-  } else {
-    M <- Mg
-    mean <- as.numeric(M %*% post$mean + des$X %*% post$beta_fixed)
-  }
+  M <- Mg
+  mean <- as.numeric(M %*% post$mean + des$X %*% post$beta_fixed)
   if (return_cov) {
     cov <- M %*% post$Sigma %*% t(M) + Kc
     cov <- (cov + t(cov)) / 2
@@ -501,8 +483,8 @@ krige_flash <- function(fl, setup, new_locations, n = 1, method = c("analytical"
       stop(sprintf("Factor %d has %d posterior means but the setup has %d locations.",
                    k, length(m), nrow(info$loc)), call. = FALSE)
     }
-    beta <- as.numeric(g$beta)
     Xo <- .krige_fixed_design_obs(info)
+    beta <- if (is.null(g$beta)) rep(0, ncol(Xo)) else as.numeric(g$beta)
     des <- .krige_design(info, loc_new, warn_outside = identical(method, "fem") && j == 1L)
     resid <- as.numeric(m - Xo %*% beta)
     if (identical(method, "analytical")) {

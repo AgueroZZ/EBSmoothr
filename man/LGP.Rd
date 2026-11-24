@@ -4,18 +4,15 @@
 \alias{LGP}
 \title{Define the L-GP Object}
 \usage{
-LGP(scale = 0, beta = NULL, beta_prec = NULL)
+LGP(scale = 0, beta = NULL)
 }
 \arguments{
-\item{scale}{A numeric value representing the scale parameter of the L-GP.}
+\item{scale}{A numeric value representing the log-precision parameter \code{theta} of the L-GP.}
 
-\item{beta}{Optional intercept state stored with the L-GP object.}
-
-\item{beta_prec}{Optional non-negative prior precision stored with the L-GP
-object.}
+\item{beta}{Optional global polynomial coefficient vector stored with the L-GP object.}
 }
 \value{
-An object of class \code{"LGP"}, a data frame containing the scale parameter.
+An object of class \code{"LGP"}.
 }
 \description{
 Creates an object from the one-parameter L-GP family.

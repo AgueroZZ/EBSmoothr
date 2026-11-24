@@ -2,12 +2,18 @@
 % Please edit documentation in R/01_LGP.R
 \name{LGP_setup}
 \alias{LGP_setup}
-\title{Build design/penalty matrices for L-GP smoothing (TMB backend)}
+\title{Build design/penalty matrices for L-GP smoothing}
 \usage{
-LGP_setup(t, p = 2, num_knots = 30, betaprec = 0, link = "identity")
+LGP_setup(
+  t,
+  p = 2,
+  num_knots = 30,
+  betaprec = -1,
+  link = c("identity", "softplus", "log")
+)
 }
 \arguments{
-\item{t}{Numeric vector of grid locations (length \code{n}).}
+\item{t}{Numeric vector of locations (length \code{n}).}
 
 \item{p}{Integer polynomial degree for the global trend basis
 (default \code{2}, corresponding to an intercept + linear term).}
@@ -15,48 +21,37 @@ LGP_setup(t, p = 2, num_knots = 30, betaprec = 0, link = "identity")
 \item{num_knots}{Integer number of knots used to build the local basis
 (default \code{30}).}
 
-\item{betaprec}{Numeric scalar controlling the legacy fallback precision on the
-global coefficients \code{beta}:
-\itemize{
-\item \code{betaprec > 0}: proper Gaussian prior with precision \code{betaprec}.
-\item \code{betaprec = 0}: diffuse (improper/flat) prior on \code{beta}.
-\item \code{betaprec < 0}: empirical-Bayes mode for \code{beta}
-(optimized rather than treated as random in Step A; see
-\code{\link{ebnm_LGP_generator}}).
-}
-This value is retained for backward compatibility. New code should prefer
-the public \code{beta_prec} argument on \code{\link{ebnm_LGP_generator}}
-and \code{\link{eb_smoother}}.}
+\item{betaprec}{Must be negative (default \code{-1}, empirical-Bayes
+\code{beta}). Random or flat prior modes on \code{beta}
+(\code{betaprec >= 0}) were removed in EBSmoothr 0.5.0.}
 
-\item{link}{One of \code{"identity"}, \code{"log"}, or
-\code{"softplus"}. This value is stored
-as \code{link_id} in the returned object for convenience; the final
-link used by the fitter is determined by the \code{link} argument in
-\code{\link{ebnm_LGP_generator}}.}
+\item{link}{One of \code{"identity"}, \code{"softplus"}, or \code{"log"}.
+Stored as \code{link_id}; the final link used by the fitter is controlled by
+the \code{link} argument to \code{\link{ebnm_LGP_generator}} or
+\code{\link{eb_smoother}}.}
 }
 \value{
-A list containing the sparse matrices \code{X}, \code{B}, \code{P},
-and additional scalars used by the TMB objective:
-\itemize{
-\item \code{logPdet}: \eqn{\log|P|} for the penalty/precision component.
-\item \code{betaprec}: the value supplied via \code{betaprec}.
-\item \code{link_id}: integer encoding of the requested link
-(\code{0} identity, \code{1} log, \code{2} softplus).
-\item \code{model_id}: internal TMB objective selector; \code{0} for L-GP.
-}
-The locations, knots and \code{p} are attached as attribute \code{"lgp_design"},
-which \code{\link{krige_GP}} and \code{\link{krige_flash}} use to evaluate a fit at
-new locations.
+A list containing sparse matrices \code{X}, \code{B}, \code{P} and
+associated metadata, with locations, knots, and \code{p} attached as
+attribute \code{"lgp_design"} for \code{\link{krige_GP}} and
+\code{\link{krige_flash}}.
 }
 \description{
 Precomputes the design matrices and penalty components used by the
 L-GP smoother. The returned list can be passed directly to
 \code{\link{ebnm_LGP_generator}} for known-standard-error workflows, or
-reused through \code{\link{eb_smoother}} with
-\code{family = "lgp"}.
+reused through \code{\link{eb_smoother}} with \code{family = "lgp"}.
 
-The model uses a global polynomial basis \code{X} (degree \code{p-1})
+The model uses a global polynomial basis \code{X} (degree \code{p - 1})
 and a local spline-like basis \code{B}. The local coefficients are
-assigned an L-GP prior implemented in TMB through a precision matrix
-\code{P} and a single scale parameter \code{theta}.
+assigned an integrated Wiener process prior represented through a precision
+matrix \code{P} and a single log-precision parameter \code{theta}.
+Global polynomial coefficients \code{beta} are estimated by empirical Bayes
+by default (or fixed via \code{beta_fixed} at fit time).
+}
+\examples{
+t <- seq(0, 1, length.out = 40)
+setup <- LGP_setup(t, p = 2, num_knots = 15)
+str(setup, max.level = 1)
+
 }

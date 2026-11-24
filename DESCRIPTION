@@ -1,7 +1,7 @@
 Package: EBSmoothr
 Type: Package
 Title: Empirical Bayes Smoothing with Continuous and Binary Markov Priors
-Version: 0.4.2
+Version: 0.5.0
 Authors@R: c(
     person(
       "EBSmoothr", "Developers",
@@ -11,31 +11,28 @@ Authors@R: c(
   )
 Author: EBSmoothr Developers [aut, cre]
 Maintainer: EBSmoothr Developers <devnull@example.com>
-Description: Provides empirical Bayes smoothers for Gaussian means using
-    local Gaussian-process (L-GP) and Matern spatial priors. Supports
-    known-noise `ebnm` workflows through `ebnm_LGP_generator()` and
-    `ebnm_Matern_generator()`, and a higher-level `eb_smoother()`
-    interface that can also learn one common observation noise SD when
-    standard errors are unknown. Supports identity, log, and softplus
-    response links, constant Gaussian baselines, point-mass reference
-    families, symmetric Markov binary normal-means models with an exact iid
-    limit, spatial scoring wrappers, TMB backends for L-GP and Matern Laplace
-    models, and exact Gaussian / INLA-SPDE backends for Matern models.
-    Matern mesh and FEM assembly use 'fmesher' and support any integer SPDE
-    smoothness order alpha > d / 2; 'INLA' is optional and needed only for
-    the cross-checking 'inla' and 'inlabru' backends.
+Description: Provides empirical Bayes smoothers for Gaussian observations
+    using local Gaussian-process (L-GP), stationary Matern SPDE, binary
+    Markov, and scale-mixture-of-exponentials priors. Supplies
+    `ebnm`-compatible solvers via `ebnm_LGP_generator()`,
+    `ebnm_Matern_generator()`, `ebnm_binary_markov()`, and
+    `ebnm_scale_exponential()`, a lightweight `eb_smoother()` wrapper that
+    can estimate one common noise standard deviation, kriging helpers
+    (`krige_GP()`, `krige_flash()`), and smooth greedy initialization for
+    `flashier` (`flash_greedy_init_smooth()`). Supports identity, softplus,
+    and log links via exact Gaussian inference, Fisher-PQL, and TMB Laplace
+    approximations. Matern mesh and FEM assembly use 'fmesher' for any
+    integer SPDE smoothness order alpha > d / 2.
 License: MIT + file LICENSE
 URL: https://github.com/AgueroZZ/EBSmoothr
 BugReports: https://github.com/AgueroZZ/EBSmoothr/issues
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
-RoxygenNote: 7.3.3
-Additional_repositories: https://inla.r-inla-download.org/R/stable
+RoxygenNote: 7.3.2
 Imports:
     TMB,
     Matrix,
     methods,
-    LaplacesDemon,
     ebnm,
     mixsqp,
     fmesher,
@@ -43,9 +40,7 @@ Imports:
 Suggests:
     testthat (>= 3.0.0),
     flashier,
-    smashr,
-    INLA,
-    inlabru
+    smashr
 LinkingTo:
     TMB,
     RcppEigen

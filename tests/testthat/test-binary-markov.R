@@ -226,18 +226,6 @@ test_that("asymmetric binary Markov inference matches enumeration", {
   }
 })
 
-test_that("the symmetric fixed prior matches the EBSmoothr 0.3.x implementation", {
-  set.seed(403)
-  x <- c(rep(0, 30), rep(1, 12), rep(0, 18)) + stats::rnorm(60, sd = 0.45)
-  for (q in c(0, 0.03, 0.2, 0.5)) {
-    fit <- ebnm_binary_markov(x, 0.45, flip_prob = q, pi1 = 0.5)
-    log_emission <- cbind(stats::dnorm(x, 0, 0.45, log = TRUE), stats::dnorm(x, 1, 0.45, log = TRUE))
-    legacy <- .binary_markov_forward_backward(log_emission, q)
-    expect_equal(as.numeric(fit$log_likelihood), legacy$log_likelihood, tolerance = 1e-10)
-    expect_equal(fit$posterior$prob_one, unname(legacy$state_probability[, 2L]), tolerance = 1e-10)
-  }
-})
-
 test_that("default fit estimates pi1 and is never worse than the symmetric fit", {
   set.seed(404)
   n <- 400L

@@ -6,140 +6,66 @@
 \usage{
 ebnm_LGP_generator(
   LGP_setup,
-  link = c("identity", "log", "softplus"),
-  backend = c("auto", "tmb", "laplace", "laplace_fisher"),
-  pc.penalty = NULL,
+  link = c("identity", "softplus", "log"),
+  backend = c("auto", "exact", "laplace", "laplace_fisher"),
   dll = "EBSmoothr"
 )
 }
 \arguments{
-\item{LGP_setup}{A list returned by \code{\link{LGP_setup}}, containing
-\code{X}, \code{B}, \code{P}, \code{logPdet}, and \code{betaprec}.}
+\item{LGP_setup}{A list returned by \code{\link{LGP_setup}}.}
 
-\item{link}{One of \code{"identity"}, \code{"log"}, or
-\code{"softplus"}. This argument overrides
-\code{LGP_setup$link_id} if present.}
+\item{link}{One of \code{"identity"}, \code{"softplus"}, or \code{"log"}.
+Overrides \code{LGP_setup$link_id} when present.}
 
-\item{backend}{Backend choice. \code{"auto"} uses \code{"tmb"} for
-\code{link = "identity"} and \code{"laplace_fisher"} for
-\code{link = "log"}, and \code{"laplace"} for
-\code{link = "softplus"}. \code{"laplace"} uses the observed-Hessian
-Laplace backend. \code{"laplace_fisher"} is available for
-\code{link = "log"} and \code{link = "softplus"}.}
-
-\item{pc.penalty}{Optional L-GP PC prior specification. Supply
-\code{list(scale = c(anchor, alpha))} or
-\code{list(latent_scale = c(anchor, alpha))} to place an exponential prior
-on \eqn{\sigma_u = \exp(-\theta / 2)} such that
-\eqn{P(\sigma_u > anchor) = alpha}. If \code{alpha} is omitted, it defaults
-to \code{0.5}. This is an opt-in prior specification for L-GP scale
-regularization, not a guaranteed convergence fix.}
+\item{backend}{Backend choice: \code{"auto"}, \code{"exact"}, \code{"laplace"},
+or \code{"laplace_fisher"}.}
 
 \item{dll}{Compiled TMB DLL name (default \code{"EBSmoothr"}).}
 }
 \value{
-A function that returns an object of class \code{"ebnm"} (and \code{"list"}).
-The closure has signature
-\code{function(x, s, g_init = NULL, fix_g = FALSE, beta_fixed = NULL, beta_prec = NULL, fix_params = character(), output = NULL)}.
-The returned fit includes posterior mean/variance, fitted hyperparameters,
-fitted/fixed \code{beta}, the resolved \code{g_init}, and the log-likelihood
-diagnostics described above.
+A function returning an object of class \code{c("list", "ebnm")}.
 }
 \description{
 Returns a function with signature
-\code{function(x, s, g_init = NULL, fix_g = FALSE, beta_fixed = NULL, beta_prec = NULL, fix_params = character(), output = NULL)}
+\code{function(x, s, g_init = NULL, fix_g = FALSE, beta_fixed = NULL, fix_params = character(), output = NULL)}
 that fits an L-GP smoother.
 
 This is the recommended public interface when the observation standard
 errors \code{s} are known and you want an \code{ebnm}-compatible L-GP
-smoother, for example inside \code{flashier} or \code{ebmf}. If the
-standard errors are unknown and you want to learn one common noise SD
-instead, use \code{\link{eb_smoother}} with \code{family = "lgp"} and
-\code{s = NULL}.
+smoother, for example inside \code{flashier}. If standard errors are unknown
+and you want to estimate one common noise SD instead, use
+\code{\link{eb_smoother}} with \code{family = "lgp"} and \code{s = NULL}.
 
 The fitted latent linear predictor is
 \deqn{\eta = B U + X \beta,}
 where \code{U} are local-basis coefficients (random effects) and
-\code{beta} are global coefficients. The single L-GP scale parameter
-\code{theta} controls the strength of smoothing through the prior/penalty
+\code{beta} are global polynomial coefficients. The single L-GP scale parameter
+\code{theta} controls smoothing through the prior precision \eqn{\exp(\theta) P}
 on \code{U}.
-
-The argument \code{link} controls how posterior moments are reported:
-\itemize{
-\item \code{"identity"}: posterior moments are for \eqn{\eta}.
-\item \code{"log"}: posterior moments are for \eqn{\exp(\eta)} using
-a log-normal moment transform.
-\item \code{"softplus"}: posterior moments are for
-\eqn{\log(1 + \exp(\eta))}. The package evaluates deterministic
-Gauss-Hermite quadrature under the marginal Gaussian Laplace
-approximation for each \eqn{\eta_i}, so reported moments match
-\code{posterior_sampler()} in expectation.
-}
-
-For \code{link = "log"}, \code{backend = "auto"} uses
-\code{"laplace_fisher"}. For \code{link = "softplus"}, it uses
-\code{"laplace"}. The Fisher backend keeps the conditional mode equal to the
-mode of the original log posterior and replaces only the Laplace posterior
-precision/log-determinant observation curvature by the Fisher/Gauss-Newton
-curvature. Explicit \code{backend = "laplace"} retains observed-Hessian
-Laplace semantics.
 }
 \details{
-\strong{Link handling.}
-The \code{link} argument here \emph{overrides} \code{LGP_setup$link_id} if present.
-This is intentional so the caller can reuse a setup object while changing the link.
+For \code{link = "identity"} (the default), \code{backend = "auto"} resolves
+to \code{"exact"}, which performs exact Gaussian marginal-likelihood
+optimization and conditional inference via profiled generalized least squares
+and Cholesky solves without TMB overhead.
 
-\strong{Step A / Step B estimation logic.}
-The public \code{beta} semantics are:
-\itemize{
-\item \code{beta_fixed}: treat \code{beta} as known.
-\item \code{beta_prec = NULL}: estimate \code{beta} by empirical Bayes.
-\item \code{beta_prec = 0}: use a flat zero-mean Gaussian prior on \code{beta}.
-\item \code{beta_prec > 0}: use a proper zero-mean Gaussian prior on \code{beta}.
-}
+For non-identity links, \code{backend = "auto"} resolves to \code{"laplace"}
+for \code{link = "softplus"} and \code{"laplace_fisher"} for
+\code{link = "log"}. Posterior moments for \code{"log"} use log-normal
+moment formulas; posterior moments for \code{"softplus"} use deterministic
+Gauss-Hermite quadrature matched to \code{posterior_sampler()}.
 
-When \code{beta_prec} is not supplied, the fitter falls back to the legacy
-\code{LGP_setup$betaprec} field so older code continues to work.
+Global polynomial coefficients \code{beta} are estimated by empirical Bayes
+(marginal likelihood maximization) unless \code{beta_fixed} or
+\code{fix_params = "beta"} is supplied.
+}
+\examples{
+set.seed(1)
+t <- seq(0, 1, length.out = 50)
+x <- sin(2 * pi * t) + rnorm(length(t), sd = 0.2)
+setup <- LGP_setup(t, num_knots = 20)
+ebnm_lgp <- ebnm_LGP_generator(setup)
+fit <- ebnm_lgp(x, s = rep(0.2, length(t)))
+fit$fitted_g
 
-With these semantics, the internal Step A / Step B logic becomes:
-\itemize{
-\item empirical-Bayes \code{beta}:
-\enumerate{
-\item Step A: integrate out \code{U} (Laplace) and optimize \code{(theta, beta)}.
-\item Step B: fix \code{(theta, beta)} at the Step A estimates and infer \code{U}.
-}
-\item fixed / flat-prior / proper-prior \code{beta}:
-\enumerate{
-\item Step A: integrate out \code{U} and \code{beta} and optimize \code{theta}.
-\item Step B: fix \code{theta} and infer \code{(U, beta)} jointly.
-}
-}
-
-\strong{Initialization and fixed-beta handling.}
-\code{g_init$beta}, when supplied, is treated as an initialization value for
-the global coefficients and is stored in the returned fit state. It is not a
-prior mean. Supplying \code{beta_fixed} fixes \code{beta} at that value
-regardless of whether \code{fix_g} is \code{TRUE} or \code{FALSE}. When
-\code{fix_g = TRUE}, \code{theta} is held fixed at \code{g_init$scale}.
-The returned function also accepts \code{fix_params}. Allowed values are
-\code{"scale"} and \code{"beta"}. Fixed scale uses
-\code{g_init$scale}, fixed beta uses \code{beta_fixed} when supplied or
-otherwise \code{g_init$beta}, and \code{fix_g = TRUE} is retained as a
-shortcut for \code{fix_params = "scale"}.
-
-\strong{Log-likelihood outputs.}
-The returned object includes multiple log-likelihood-style quantities:
-\itemize{
-\item \code{log_likelihood}: the primary value returned, intended to be
-backward-compatible with \pkg{EBMFSmooth}. When Step A is run
-(\code{fix_g = FALSE}), this equals the integrated (marginal) objective
-from Step A, i.e. \code{-optA$value}.
-\item \code{log_likelihood_stepA}: the Step A integrated log-likelihood
-(same as \code{log_likelihood} when Step A is run).
-\item \code{log_likelihood_stepB_joint}: the joint log density at the Step B
-MAP estimate (no Laplace correction).
-\item \code{log_likelihood_stepB_laplace}: Laplace approximation around the
-Step B MAP. With consistent objectives, this matches \code{log_likelihood}
-when Step A is run; it is mainly provided as a diagnostic.
-}
 }
