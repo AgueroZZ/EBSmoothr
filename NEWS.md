@@ -1,3 +1,26 @@
+# EBSmoothr 0.6.0
+
+## New features
+
+- `veb_reg()` and `veb_reg_generator()`: general variational empirical Bayes
+  linear regression engine (following Kim, Wang, Carbonetto & Stephens, 2024)
+  with an `ebnm`-compatible interface (`x`, `s`, `Phi`, `prior_family`,
+  `mode`, `scale`, `g_init`, `fix_g`, `output`). Supports native closed-form
+  variational EM for `"point_normal"`, `"normal"`, `"normal_scale_mixture"`
+  (aliases `"scale_normal"`, `"ash"`), `"point_exponential"`, and
+  `"scale_exponential"`, as well as a generic colored-CAVI backend for any
+  other `ebnm` prior family or custom `ebnm`-style function. Handles missing
+  observations (`s = Inf`) natively and returns both curve-level `posterior`
+  moments on `Phi %*% theta` and coefficient-level `coef` moments on `theta`.
+- `bspline_basis()`, `ebnm_bspline_nn()`, and `ebnm_bspline_nn_generator()`:
+  non-negative B-spline structured-EBNM solver implemented as a direct one-line
+  call to `veb_reg(x, s, Phi = B, prior_family = "point_exponential")`.
+- `unimodal_step_matrix()`, `ebnm_bspline_unimodal_ms()`, and
+  `ebnm_bspline_unimodal_ms_generator()`: strictly unimodal non-negative
+  B-spline structured-EBNM solver that evaluates `veb_reg()` across dyadic
+  multiscale step-spline dictionaries `Phi_{m0}^{ms} = B %*% T_{m0}^{ms}`
+  (`m0 = 1..M`) under a uniform mode prior `p(m0) = 1 / M`.
+
 # EBSmoothr 0.5.0
 
 Major refactor, dependency cleanup, and tighter defaults.

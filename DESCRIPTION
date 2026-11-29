@@ -1,7 +1,7 @@
 Package: EBSmoothr
 Type: Package
-Title: Empirical Bayes Smoothing with Continuous and Binary Markov Priors
-Version: 0.5.0
+Title: Empirical Bayes Smoothing with Continuous, Spline, and Markov Priors
+Version: 0.6.0
 Authors@R: c(
     person(
       "EBSmoothr", "Developers",
@@ -13,11 +13,14 @@ Author: EBSmoothr Developers [aut, cre]
 Maintainer: EBSmoothr Developers <devnull@example.com>
 Description: Provides empirical Bayes smoothers for Gaussian observations
     using local Gaussian-process (L-GP), stationary Matern SPDE, binary
-    Markov, and scale-mixture-of-exponentials priors. Supplies
-    `ebnm`-compatible solvers via `ebnm_LGP_generator()`,
-    `ebnm_Matern_generator()`, `ebnm_binary_markov()`, and
-    `ebnm_scale_exponential()`, a lightweight `eb_smoother()` wrapper that
-    can estimate one common noise standard deviation, kriging helpers
+    Markov, scale-mixture-of-exponentials, and B-spline priors. Includes a
+    general variational empirical Bayes linear regression engine (`veb_reg()`,
+    `veb_reg_generator()`) supporting `ebnm` prior families, together with
+    modular non-negative (`ebnm_bspline_nn()`, `ebnm_bspline_nn_generator()`)
+    and multiscale strictly unimodal (`ebnm_bspline_unimodal_ms()`,
+    `ebnm_bspline_unimodal_ms_generator()`) B-spline solvers. Also supplies
+    `ebnm_LGP_generator()`, `ebnm_Matern_generator()`, `ebnm_binary_markov()`,
+    `ebnm_scale_exponential()`, `eb_smoother()`, kriging helpers
     (`krige_GP()`, `krige_flash()`), and smooth greedy initialization for
     `flashier` (`flash_greedy_init_smooth()`). Supports identity, softplus,
     and log links via exact Gaussian inference, Fisher-PQL, and TMB Laplace

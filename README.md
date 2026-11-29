@@ -1,10 +1,11 @@
 # EBSmoothr
 
 `EBSmoothr` provides empirical Bayes smoothers for Gaussian observations with
-L-GP, Matern SPDE, binary Markov, and scale-mixture-of-exponentials priors. It
-supports known observation standard errors through `ebnm`-compatible interfaces
-for `flashier` as well as a lightweight `eb_smoother()` wrapper that can
-estimate one common scalar noise standard deviation when `s = NULL`.
+L-GP, Matern SPDE, binary Markov, scale-mixture-of-exponentials, and
+shape-constrained B-spline priors. It supports known observation standard errors
+through `ebnm`-compatible interfaces for `flashier` as well as a lightweight
+`eb_smoother()` wrapper that can estimate one common scalar noise standard
+deviation when `s = NULL`.
 
 ## Installation
 
@@ -16,7 +17,7 @@ pak::pak("AgueroZZ/EBSmoothr")
 To install a specific release tag:
 
 ```r
-pak::pak("AgueroZZ/EBSmoothr@v0.5.0")
+pak::pak("AgueroZZ/EBSmoothr@v0.6.0")
 ```
 
 ## Continuous smoothers
@@ -43,6 +44,20 @@ pak::pak("AgueroZZ/EBSmoothr@v0.5.0")
   exact `ebnm` interface.
 - `ebnm_scale_exponential()` fits a point-mass plus scale-mixture-of-exponentials
   non-negative `ebnm` prior.
+
+## Variational empirical Bayes regression and shape-constrained splines
+
+- `veb_reg()` and `veb_reg_generator()` fit empirical Bayes linear regression
+  `x = Phi %*% theta + eps` (`eps_i ~ N(0, s_i^2)`) across `ebnm` coefficient
+  prior families (`"point_normal"`, `"point_exponential"`, `"scale_normal"`,
+  `"scale_exponential"`, `"point_laplace"`, etc.) via variational EM (Kim et al.,
+  2024), returning curve-level `posterior` moments alongside coefficient-level
+  `coef` moments.
+- `ebnm_bspline_nn()` / `ebnm_bspline_nn_generator()` fit smooth non-negative
+  B-spline curves via `veb_reg(x, s, Phi = bspline_basis(t, df))`.
+- `ebnm_bspline_unimodal_ms()` / `ebnm_bspline_unimodal_ms_generator()` fit
+  smooth, non-negative, strictly unimodal B-spline curves via multiscale
+  step-cone dictionaries (`unimodal_step_matrix()`) and `veb_reg()`.
 
 ## Development
 
