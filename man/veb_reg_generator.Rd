@@ -20,20 +20,16 @@ veb_reg_generator(
 \item{Phi}{Numeric (or \code{Matrix}) design/basis matrix of dimension
 \eqn{T \times d}.}
 
-\item{prior_family}{Prior family for the regression coefficients
-\eqn{\theta_j}: either a character string naming a prior family—such as
-\code{"point_normal"}, \code{"point_exponential"}, \code{"normal_scale_mixture"} (or
-aliases \code{"scale_normal"}, \code{"ash"}), \code{"scale_exponential"}, \code{"normal"},
-\code{"point_laplace"}, \code{"generalized_binary"}, \code{"unimodal"},
-\code{"unimodal_symmetric"}, \code{"unimodal_nonnegative"},
-\code{"unimodal_nonpositive"}, \code{"horseshoe"}, \code{"npmle"}, \code{"flat"}, or
-\code{"point_mass"}—or a custom \code{ebnm}-style function
-\verb{function(x, s, g_init, fix_g, output)}.}
+\item{prior_family}{Exact variational-EM prior family for the regression
+coefficients \eqn{\theta_j}: one of \code{"point_normal"}, \code{"point_exponential"},
+\code{"normal_scale_mixture"} (aliases \code{"scale_normal"}, \code{"ash"}),
+\code{"scale_exponential"}, or \code{"normal"}.}
 
-\item{mode}{Prior mode (numeric scalar, default \code{0}, or \code{"estimate"} for
-\code{ebnm} families supporting an estimated mode).}
+\item{mode}{Finite numeric scalar giving the prior mode (default \code{0}; ignored
+when \code{fix_g = TRUE}, where \code{g_init} specifies the prior).}
 
-\item{scale}{Either \code{"estimate"} (default) or positive prior scale(s).}
+\item{scale}{Either \code{"estimate"} (default) or positive prior scale(s)
+(ignored when \code{fix_g = TRUE}).}
 
 \item{init}{Initialization strategy for active coefficients: \code{"ridge"}
 (default, diagonally preconditioned ridge WLS as recommended by Kim et al.,
@@ -44,10 +40,10 @@ aliases \code{"scale_normal"}, \code{"ash"}), \code{"scale_exponential"}, \code{
 
 \item{maxiter}{Maximum number of variational EM iterations (default \code{100L}).}
 
-\item{tol}{Relative ELBO convergence tolerance (default \code{1e-7}).}
+\item{tol}{Relative convergence tolerance (default \code{1e-7}).}
 
-\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} when using a generic
-\code{ebnm} prior family.}
+\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
+\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
 }
 \value{
 A function with signature \verb{(x, s, g_init = NULL, fix_g = FALSE, output = ebnm::ebnm_output_default())}.

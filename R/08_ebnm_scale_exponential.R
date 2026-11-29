@@ -20,16 +20,18 @@
 ## h = 1 / (t + c), m2 = c h and log R = -log(t + h), with no cancellation
 ## (depth 30 is exact to double precision for t >= 5).
 .expmix_trunc_moments <- function(t, depth = 30L) {
-  h <- m2 <- log_R <- t
+  h <- m2 <- v <- log_R <- t
   small <- t < 5
   if (any(small)) {
     ts <- t[small]
     lr <- stats::pnorm(ts, lower.tail = FALSE, log.p = TRUE) -
       stats::dnorm(ts, log = TRUE)
-    hs <- exp(-lr) - ts
+    lam <- exp(-lr)
+    hs <- lam - ts
     log_R[small] <- lr
     h[small] <- hs
     m2[small] <- 1 - ts * hs
+    v[small] <- pmax(1 - lam * hs, 0)
   }
   if (any(!small)) {
     tl <- t[!small]
@@ -39,8 +41,43 @@
     log_R[!small] <- -log(tl + hl)
     h[!small] <- hl
     m2[!small] <- cf * hl
+    v[!small] <- pmax(hl * (cf - hl), 0)
   }
-  list(h = h, m2 = m2, log_R = log_R)
+  list(h = h, m2 = m2, v = v, log_R = log_R)
+}
+
+## Sample U = Z' - t >= 0 where Z' ~ N(0, 1) truncated to [t, Inf).
+## Inverse CDF for t <= 5; Robert (1995) exponential accept-reject for t > 5
+## (avoids qnorm underflow and zp - t catastrophic cancellation when t >> 1).
+.expmix_sample_trunc_norm <- function(t_vec) {
+  n <- length(t_vec)
+  if (n == 0L) return(numeric(0))
+  out <- numeric(n)
+  small <- t_vec <= 5
+  if (any(small)) {
+    ts <- t_vec[small]
+    logp <- stats::pnorm(ts, lower.tail = FALSE, log.p = TRUE) +
+      log(stats::runif(length(ts)))
+    zp <- stats::qnorm(logp, lower.tail = FALSE, log.p = TRUE)
+    out[small] <- pmax(zp - ts, 0)
+  }
+  if (any(!small)) {
+    tl <- t_vec[!small]
+    rem <- seq_along(tl)
+    res_l <- numeric(length(tl))
+    delta <- 2 / (tl * (1 + sqrt(1 + 4 / (tl^2))))
+    alpha <- tl + delta
+    while (length(rem) > 0L) {
+      u_prop <- stats::rexp(length(rem)) / alpha[rem]
+      acc <- stats::rexp(length(rem)) >= 0.5 * ((u_prop - delta[rem])^2)
+      if (any(acc)) {
+        res_l[rem[acc]] <- u_prop[acc]
+        rem <- rem[!acc]
+      }
+    }
+    out[!small] <- res_l
+  }
+  out
 }
 
 ## Default grid: from min(s) / 10 up to 2 * max(x - mode), spaced by `mult`.
@@ -52,17 +89,30 @@
 }
 
 ## Component log marginal likelihoods and posterior moments, all at once.
-## ll is n x (K + 1), column 1 the point mass at mode; h and m2 are n x K
+## ll is n x (K + 1), column 1 the point mass at mode; h, m2, and v are n x K
 ## (moments of (theta - mode) / s under each exponential component). For scale
-## sigma (rate a = 1 / sigma), with z = (x - mode) / s and t = s a - z:
-##   log p(x | k) = log a - log(2 pi) / 2 - z^2 / 2 + log R(t).
+## sigma (rate a = 1 / sigma), with z = (x - mode) / s, r = s a, and t = r - z:
+##   log p(x | k) = -log sigma + 0.5 * (r - 2 z) * r + log(1 - Phi(t))  (t < 5)
+##                = -log sigma - 0.5 * log(2 pi) - 0.5 * z^2 + log R(t) (t >= 5),
+## avoiding both z^2 - t^2 cancellation as s -> 0 and 1 - Phi(t) underflow as s -> Inf.
 .expmix_components <- function(x, s, mode, scale) {
   z <- (x - mode) / s
   base <- -0.5 * log(2 * pi) - 0.5 * z^2
-  tt <- outer(s, 1 / scale) - z
+  r <- outer(s, 1 / scale)
+  tt <- r - z
   mom <- .expmix_trunc_moments(tt)
-  ll <- cbind(base - log(s), base + mom$log_R - rep(log(scale), each = length(x)))
-  list(ll = ll, h = mom$h, m2 = mom$m2, z = z)
+  log_sc <- rep(log(scale), each = length(x))
+  ll_exp <- matrix(0, length(x), length(scale))
+  sm <- tt < 5
+  if (any(sm)) {
+    ll_exp[sm] <- 0.5 * (r[sm] - 2 * rep(z, length(scale))[sm]) * r[sm] +
+      stats::pnorm(tt[sm], lower.tail = FALSE, log.p = TRUE) - log_sc[sm]
+  }
+  if (any(!sm)) {
+    ll_exp[!sm] <- rep(base, length(scale))[!sm] + mom$log_R[!sm] - log_sc[!sm]
+  }
+  ll <- cbind(base - log(s), ll_exp)
+  list(ll = ll, h = mom$h, m2 = mom$m2, v = mom$v, z = z, tt = tt, r = r)
 }
 
 .expmix_loglik_matrix <- function(x, s, mode, scale) {
@@ -252,17 +302,22 @@ ebnm_scale_exponential <- function(x,
     ## Posterior component weights (n x (K + 1)).
     W <- (L * rep(w, each = length(x))) / lik_rows
     ## theta - mode = s * Z, Z ~ N(-t, 1) truncated to [0, Inf).
-    m1 <- s * rowSums(W[, -1, drop = FALSE] * comp$h)
-    m2 <- s^2 * rowSums(W[, -1, drop = FALSE] * comp$m2)
-    post_var <- pmax(m2 - m1^2, 0)
+    hbar <- rowSums(W[, -1, drop = FALSE] * comp$h)
+    m1 <- s * hbar
+    vz <- rowSums(W[, -1, drop = FALSE] * comp$v) +
+      W[, 1] * (hbar^2) +
+      rowSums(W[, -1, drop = FALSE] * ((comp$h - hbar)^2))
+    post_var <- (s^2) * pmax(vz, 0)
     post_mean <- mode + m1
-    post_m2 <- m2 + 2 * mode * m1 + mode^2
+    post_m2 <- post_mean^2 + post_var
 
     posterior <- list()
     if ("posterior_mean" %in% output) posterior$mean <- post_mean
     if ("posterior_sd" %in% output) posterior$sd <- sqrt(post_var)
     if ("posterior_second_moment" %in% output) posterior$second_moment <- post_m2
-    if ("lfsr" %in% output) posterior$lfsr <- W[, 1]
+    if ("lfsr" %in% output) {
+      posterior$lfsr <- .veb_expmix_lfsr(W, x - mode, s, grid, mode)
+    }
     if (length(want_post) > 0) retlist$posterior <- .expmix_df(posterior)
   }
 
@@ -288,11 +343,7 @@ ebnm_scale_exponential <- function(x,
         nz <- k > 1L
         if (any(nz)) {
           tj <- s[j] / grid[k[nz] - 1L] - z[j]
-          ## Z' = Z + t ~ N(0, 1) truncated to [t, Inf), by inverse CDF.
-          logp <- stats::pnorm(tj, lower.tail = FALSE, log.p = TRUE) +
-            log(stats::runif(sum(nz)))
-          zp <- stats::qnorm(logp, lower.tail = FALSE, log.p = TRUE)
-          out[nz, j] <- mode + s[j] * pmax(zp - tj, 0)
+          out[nz, j] <- mode + s[j] * .expmix_sample_trunc_norm(tj)
         }
       }
       out

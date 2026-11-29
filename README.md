@@ -17,7 +17,7 @@ pak::pak("AgueroZZ/EBSmoothr")
 To install a specific release tag:
 
 ```r
-pak::pak("AgueroZZ/EBSmoothr@v0.6.1")
+pak::pak("AgueroZZ/EBSmoothr@v0.6.2")
 ```
 
 ## Continuous smoothers
@@ -49,8 +49,8 @@ pak::pak("AgueroZZ/EBSmoothr@v0.6.1")
 
 - `veb_reg()` and `veb_reg_generator()` fit empirical Bayes linear regression
   `x = Phi %*% theta + eps` (`eps_i ~ N(0, s_i^2)`) across `ebnm` coefficient
-  prior families (`"point_normal"`, `"point_exponential"`, `"scale_normal"`,
-  `"scale_exponential"`, `"point_laplace"`, etc.) via variational EM (Kim et al.,
+  prior families (`"point_normal"`, `"normal"`, `"scale_normal"` / `"ash"`,
+  `"point_exponential"`, and `"scale_exponential"`) via exact variational EM (Kim et al.,
   2024), returning curve-level `posterior` moments alongside coefficient-level
   `coef` moments.
 - `ebnm_bspline_nn()` / `ebnm_bspline_nn_generator()` fit smooth non-negative

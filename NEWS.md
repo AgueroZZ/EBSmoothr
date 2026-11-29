@@ -1,3 +1,23 @@
+# EBSmoothr 0.6.2
+
+## Changes and bug fixes
+
+- `veb_reg()`: streamlined `prior_family` to the five prior families with exact
+  closed-form coordinate CAVI E-steps and exact closed-form variational-EM
+  M-steps following Kim, Wang, Carbonetto & Stephens (2024)—`"point_normal"`,
+  `"normal"`, `"normal_scale_mixture"` (aliases `"scale_normal"`, `"ash"`),
+  `"point_exponential"`, and `"scale_exponential"`—removing the heuristic
+  black-box pseudo-data fallback.
+- `veb_reg()` and `ebnm_scale_exponential()`: replaced large-`t` inverse-CDF
+  `qnorm()` truncated-normal draws with Robert (1995)'s exact exponential
+  accept-reject sampler, eliminating catastrophic cancellation when a basis
+  column has tiny positive observation weight near a missing boundary.
+- `veb_reg()` and `ebnm_scale_exponential()`: eliminated floating-point
+  cancellation in posterior variances, log-likelihoods, and orthogonal-design
+  log-likelihood conversions at very small `s` (e.g. `s = 1e-8`), computed exact
+  sign `lfsr` for shifted `scale_exponential` (`mode != 0`), and canonicalized
+  `normalmix` component ordering (`g_init`) on entry.
+
 # EBSmoothr 0.6.1
 
 ## Bug fixes

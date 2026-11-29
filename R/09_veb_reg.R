@@ -3,16 +3,16 @@
 ## Fits the known-variance normal linear regression model
 ##   x_i = (Phi %*% theta)_i + eps_i,   eps_i ~ N(0, s_i^2),
 ##   theta_j ~ iid g in G,
-## via mean-field variational EM q(theta) = prod_j q_j(theta_j) following
+## via exact mean-field variational EM q(theta) = prod_j q_j(theta_j) following
 ## Kim, Wang, Carbonetto & Stephens (2024, JMLR 25(185): 1-59).
 ##
-## Native closed-form variational EM backends are provided for:
-##   - "point_normal", "normal", "normal_scale_mixture" (aliases "scale_normal", "ash")
-##   - "point_exponential", "scale_exponential"
-## All remaining `ebnm` prior families (e.g. "point_laplace", "generalized_binary",
-## "unimodal*", "horseshoe", "npmle", "flat", "point_mass", or a custom
-## `ebnm`-compatible function) are supported via a graph-colored generic `ebnm`
-## CAVI backend.
+## Supported prior families (all with exact closed-form coordinate CAVI E-steps
+## and exact closed-form VEB-EM M-steps):
+##   - "point_normal"
+##   - "normal"
+##   - "normal_scale_mixture" (aliases "scale_normal", "ash")
+##   - "point_exponential"
+##   - "scale_exponential"
 
 .veb_ridge_solve <- function(G, b, ridge = 0.05) {
   k <- length(b)
@@ -32,25 +32,6 @@
   all(off <= tol * denom)
 }
 
-.veb_color_gram <- function(G, active, tol = 1e-12) {
-  k <- length(active)
-  if (k == 0L) return(list())
-  if (k == 1L) return(list(active))
-  G_act <- G[active, active, drop = FALSE]
-  d <- diag(G_act)
-  adj <- abs(G_act) > tol * sqrt(outer(d, d))
-  diag(adj) <- FALSE
-  colors <- integer(k)
-  for (i in seq_len(k)) {
-    nbrs <- which(adj[i, seq_len(i - 1L)])
-    used <- if (length(nbrs)) colors[nbrs] else integer(0)
-    c_val <- 1L
-    while (c_val %in% used) c_val <- c_val + 1L
-    colors[i] <- c_val
-  }
-  lapply(seq_len(max(colors)), function(c_val) active[colors == c_val])
-}
-
 .veb_normmix_g <- function(pi, mean, sd) {
   K <- length(pi)
   structure(
@@ -67,43 +48,106 @@
   c(0, lo * mult^(seq_len(n_grid) - 1L))
 }
 
-## Normalize a "gammamix" with shape = 1 into canonical (scale[1] = 0, scale[-1] > 0)
+## Validate and canonicalize a "normalmix" object regardless of component order
+.veb_normalize_normmix_g <- function(g, family, fix_g = FALSE) {
+  if (!inherits(g, "normalmix")) {
+    stop("For ", family, ", `g_init` must be of class \"normalmix\".", call. = FALSE)
+  }
+  w <- as.numeric(g$pi)
+  L <- length(w)
+  if (L < 1L || any(!is.finite(w)) || any(w < 0) || sum(w) <= 0) {
+    stop("`g_init$pi` must be a non-empty vector of non-negative weights with positive sum.", call. = FALSE)
+  }
+  mn <- rep(as.numeric(g$mean), length.out = L)
+  sd <- rep(as.numeric(g$sd), length.out = L)
+  if (any(!is.finite(mn)) || any(!is.finite(sd)) || any(sd < 0)) {
+    stop("`g_init` must have finite `mean` and finite non-negative `sd`.", call. = FALSE)
+  }
+  if (length(unique(mn[w > 0])) > 1L) {
+    stop("`g_init` must have one common prior mode across active components.", call. = FALSE)
+  }
+  w <- w / sum(w)
+  md <- mn[which(w > 0)[1L]]
+  w0 <- sum(w[sd == 0])
+  pos <- which(sd > 0)
+  if (length(pos) > 0L) {
+    ord <- order(sd[pos])
+    pos_sd <- sd[pos[ord]]
+    w_pos <- w[pos[ord]]
+    if (anyDuplicated(pos_sd)) {
+      usd <- unique(pos_sd)
+      w_pos <- vapply(usd, function(val) sum(w_pos[pos_sd == val]), numeric(1))
+      pos_sd <- usd
+    }
+  } else {
+    pos_sd <- numeric(0)
+    w_pos <- numeric(0)
+  }
+
+  if (identical(family, "normal")) {
+    if (fix_g && ((w0 > 0 && length(pos_sd) > 0L) || length(pos_sd) > 1L)) {
+      stop("For `prior_family = \"normal\"` with `fix_g = TRUE`, `g_init` must have a single normal (or point-mass) component.", call. = FALSE)
+    }
+  } else if (identical(family, "point_normal")) {
+    if (length(pos_sd) > 1L) {
+      stop("For `prior_family = \"point_normal\"`, `g_init` must have at most one positive `sd`.", call. = FALSE)
+    }
+  }
+
+  has_zero <- (w0 > 0) || any(sd == 0)
+  sd_grid <- if (has_zero) c(0, pos_sd) else pos_sd
+  w_grid <- if (has_zero) c(w0, w_pos) else w_pos
+  list(
+    pi0 = w0,
+    sigma2 = if (length(pos_sd) > 0L) pos_sd[length(pos_sd)]^2 else 0,
+    sd_grid = sd_grid,
+    w = w_grid,
+    mode = md,
+    canon_g = .veb_normmix_g(w_grid, md, sd_grid)
+  )
+}
+
+## Validate and canonicalize a "gammamix" with shape = 1 into (scale[1] = 0, scale[-1] > 0)
 .veb_normalize_expmix_g <- function(g) {
   if (!inherits(g, "gammamix") || any(g$shape != 1)) {
     stop("`g_init` must be a \"gammamix\" with all shapes equal to 1.", call. = FALSE)
   }
   w <- as.numeric(g$pi)
-  sc <- as.numeric(g$scale)
-  sh <- if (is.null(g$shift)) rep(0, length(w)) else rep(as.numeric(g$shift), length.out = length(w))
-  if (length(unique(sh)) != 1L || any(sc < 0) || any(!is.finite(sc)) || any(!is.finite(w)) || any(w < 0)) {
-    stop("`g_init` must have one common shift, non-negative scales, and non-negative weights.", call. = FALSE)
+  L <- length(w)
+  if (L < 1L || any(!is.finite(w)) || any(w < 0) || sum(w) <= 0) {
+    stop("`g_init$pi` must be a non-empty vector of non-negative weights with positive sum.", call. = FALSE)
+  }
+  sc <- rep(as.numeric(g$scale), length.out = L)
+  sh <- if (is.null(g$shift)) rep(0, L) else rep(as.numeric(g$shift), length.out = L)
+  if (any(!is.finite(sh)) || length(unique(sh[w > 0])) > 1L || any(!is.finite(sc)) || any(sc < 0)) {
+    stop("`g_init` must have one common finite shift and finite non-negative scales.", call. = FALSE)
   }
   w <- w / sum(w)
-  md <- sh[1L]
+  md <- sh[which(w > 0)[1L]]
   w0 <- sum(w[sc == 0])
   pos <- which(sc > 0)
   if (length(pos) == 0L) {
-    return(list(pi0 = 1, w = c(1, 0), grid = 1, mode = md, raw_g = g))
+    return(list(pi0 = 1, w = c(1, 0), grid = 1, mode = md))
   }
   ord <- order(sc[pos])
   grid_u <- sc[pos[ord]]
   w_pos <- w[pos[ord]]
-  ## Merge duplicate positive scales if any
   if (anyDuplicated(grid_u)) {
     ug <- unique(grid_u)
     w_pos <- vapply(ug, function(val) sum(w_pos[grid_u == val]), numeric(1))
     grid_u <- ug
   }
-  list(pi0 = w0, w = c(w0, w_pos), grid = grid_u, mode = md, raw_g = g)
+  list(pi0 = w0, w = c(w0, w_pos), grid = grid_u, mode = md)
 }
 
 ## Exact prior moments, sign support, and lfsr for unobserved coordinates (q_j^* = g)
-.veb_prior_summary <- function(g, fallback_fn = NULL) {
+.veb_prior_summary <- function(g) {
   if (inherits(g, "normalmix")) {
-    w <- as.numeric(g$pi); L <- length(w)
+    w <- as.numeric(g$pi); w <- w / sum(w); L <- length(w)
     m <- rep(as.numeric(g$mean), length.out = L)
     s <- rep(as.numeric(g$sd), length.out = L)
-    mu <- sum(w * m); m2 <- sum(w * (m^2 + s^2)); v <- max(m2 - mu^2, 0)
+    mu <- sum(w * m)
+    v <- sum(w * (s^2 + (m - mu)^2))
     p_neg <- sum(w[s == 0 & m < 0]) +
       if (any(s > 0)) sum(w[s > 0] * stats::pnorm(0, mean = m[s > 0], sd = s[s > 0])) else 0
     p_pos <- sum(w[s == 0 & m > 0]) +
@@ -111,15 +155,16 @@
     lfsr <- pmin(pmax(1 - max(p_neg, p_pos), 0), 1)
     nn <- all(s[w > 0] == 0 & m[w > 0] >= 0)
     np <- all(s[w > 0] == 0 & m[w > 0] <= 0)
-    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = np, known = TRUE))
+    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = np))
   }
   if (inherits(g, "gammamix")) {
-    w <- as.numeric(g$pi); L <- length(w)
+    w <- as.numeric(g$pi); w <- w / sum(w); L <- length(w)
     sh <- if (is.null(g$shift)) rep(0, L) else rep(as.numeric(g$shift), length.out = L)
     sc <- rep(as.numeric(g$scale), length.out = L)
     a <- rep(as.numeric(g$shape), length.out = L)
     cm <- sh + a * sc; cv <- a * (sc^2)
-    mu <- sum(w * cm); m2 <- sum(w * (cm^2 + cv)); v <- max(m2 - mu^2, 0)
+    mu <- sum(w * cm)
+    v <- sum(w * (cv + (cm - mu)^2))
     p_neg <- 0; p_pos <- 0
     for (l in seq_len(L)) {
       if (w[l] == 0) next
@@ -135,106 +180,13 @@
     }
     lfsr <- pmin(pmax(1 - max(p_neg, p_pos), 0), 1)
     nn <- all(sh[w > 0] >= 0) && all(sc[w > 0] >= 0)
-    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = FALSE, known = TRUE))
+    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = FALSE))
   }
-  if (inherits(g, "laplacemix")) {
-    w <- as.numeric(g$pi); L <- length(w)
-    m <- rep(as.numeric(g$mean), length.out = L)
-    sc <- rep(as.numeric(g$scale), length.out = L)
-    mu <- sum(w * m); m2 <- sum(w * (m^2 + 2 * sc^2)); v <- max(m2 - mu^2, 0)
-    p_neg <- 0; p_pos <- 0
-    for (l in seq_len(L)) {
-      if (w[l] == 0) next
-      if (sc[l] == 0) {
-        if (m[l] < 0) p_neg <- p_neg + w[l]
-        if (m[l] > 0) p_pos <- p_pos + w[l]
-      } else {
-        pn_l <- if (m[l] >= 0) 0.5 * exp(-m[l] / sc[l]) else 1 - 0.5 * exp(m[l] / sc[l])
-        p_neg <- p_neg + w[l] * pn_l
-        p_pos <- p_pos + w[l] * (1 - pn_l)
-      }
-    }
-    lfsr <- pmin(pmax(1 - max(p_neg, p_pos), 0), 1)
-    nn <- all(sc[w > 0] == 0 & m[w > 0] >= 0)
-    np <- all(sc[w > 0] == 0 & m[w > 0] <= 0)
-    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = np, known = TRUE))
-  }
-  if (inherits(g, "unimix")) {
-    w <- as.numeric(g$pi); L <- length(w)
-    lo <- pmin(as.numeric(g$a), as.numeric(g$b))
-    hi <- pmax(as.numeric(g$a), as.numeric(g$b))
-    cm <- 0.5 * (lo + hi); cv <- ((hi - lo)^2) / 12
-    mu <- sum(w * cm); m2 <- sum(w * (cm^2 + cv)); v <- max(m2 - mu^2, 0)
-    p_neg <- 0; p_pos <- 0
-    for (l in seq_len(L)) {
-      if (w[l] == 0) next
-      if (hi[l] == lo[l]) {
-        if (lo[l] < 0) p_neg <- p_neg + w[l]
-        if (lo[l] > 0) p_pos <- p_pos + w[l]
-      } else {
-        p_neg <- p_neg + w[l] * min(max((0 - lo[l]) / (hi[l] - lo[l]), 0), 1)
-        p_pos <- p_pos + w[l] * min(max((hi[l] - 0) / (hi[l] - lo[l]), 0), 1)
-      }
-    }
-    lfsr <- pmin(pmax(1 - max(p_neg, p_pos), 0), 1)
-    nn <- all(lo[w > 0] >= 0)
-    np <- all(hi[w > 0] <= 0)
-    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = np, known = TRUE))
-  }
-  if (inherits(g, "tnormalmix")) {
-    w <- as.numeric(g$pi); L <- length(w)
-    m <- rep(as.numeric(g$mean), length.out = L)
-    s <- rep(as.numeric(g$sd), length.out = L)
-    lo <- rep(as.numeric(g$a), length.out = L)
-    hi <- rep(as.numeric(g$b), length.out = L)
-    cm <- numeric(L); cv <- numeric(L); p_neg <- 0; p_pos <- 0
-    for (l in seq_len(L)) {
-      if (w[l] == 0) next
-      if (s[l] == 0 || lo[l] == hi[l]) {
-        val <- if (s[l] == 0) m[l] else lo[l]
-        cm[l] <- val; cv[l] <- 0
-        if (val < 0) p_neg <- p_neg + w[l]
-        if (val > 0) p_pos <- p_pos + w[l]
-      } else {
-        al <- (lo[l] - m[l]) / s[l]; bl <- (hi[l] - m[l]) / s[l]
-        pa <- stats::pnorm(al); pb <- stats::pnorm(bl)
-        Z <- max(pb - pa, 1e-300)
-        da <- if (is.finite(al)) stats::dnorm(al) else 0
-        db <- if (is.finite(bl)) stats::dnorm(bl) else 0
-        ada <- if (is.finite(al)) al * da else 0
-        bdb <- if (is.finite(bl)) bl * db else 0
-        cm[l] <- m[l] + s[l] * (da - db) / Z
-        cv[l] <- (s[l]^2) * max(1 + (ada - bdb) / Z - ((da - db) / Z)^2, 0)
-        z0 <- (0 - m[l]) / s[l]
-        p0 <- min(max((stats::pnorm(z0) - pa) / Z, 0), 1)
-        p_neg <- p_neg + w[l] * p0
-        p_pos <- p_pos + w[l] * (1 - p0)
-      }
-    }
-    mu <- sum(w * cm); m2 <- sum(w * (cm^2 + cv)); v <- max(m2 - mu^2, 0)
-    lfsr <- pmin(pmax(1 - max(p_neg, p_pos), 0), 1)
-    nn <- all(ifelse(s[w > 0] == 0, m[w > 0] >= 0, lo[w > 0] >= 0))
-    np <- all(ifelse(s[w > 0] == 0, m[w > 0] <= 0, hi[w > 0] <= 0))
-    return(list(mean = mu, var = v, lfsr = lfsr, nonneg = nn, nonpos = np, known = TRUE))
-  }
-  if (!is.null(fallback_fn) && !is.null(g)) {
-    fb <- tryCatch(
-      fallback_fn(x = 0, s = Inf, g_init = g, fix_g = TRUE,
-                  output = c("posterior_mean", "posterior_sd", "posterior_second_moment", "lfsr")),
-      error = function(e) NULL
-    )
-    if (!is.null(fb) && !is.null(fb$posterior)) {
-      pm <- as.numeric(fb$posterior$mean[1L])
-      pv <- if (!is.null(fb$posterior$sd)) as.numeric(fb$posterior$sd[1L])^2 else 0
-      lf <- if (!is.null(fb$posterior$lfsr)) as.numeric(fb$posterior$lfsr[1L]) else NA_real_
-      return(list(mean = pm, var = pv, lfsr = lf, nonneg = FALSE, nonpos = FALSE, known = TRUE))
-    }
-  }
-  list(mean = 0, var = NA_real_, lfsr = NA_real_, nonneg = FALSE, nonpos = FALSE, known = FALSE)
+  stop("Unsupported fitted prior class: ", paste(class(g), collapse = "/"), call. = FALSE)
 }
 
 ## Sample `nsamp x m` iid draws directly from a fitted 1-D prior `g`
-.veb_sample_prior <- function(g, nsamp, m, fallback_fn = NULL) {
+.veb_sample_prior <- function(g, nsamp, m) {
   N <- nsamp * m
   if (N == 0L) return(matrix(0, nsamp, m))
   if (inherits(g, "normalmix")) {
@@ -260,60 +212,7 @@
     }
     return(matrix(vals, nsamp, m))
   }
-  if (inherits(g, "laplacemix")) {
-    w <- pmax(as.numeric(g$pi), 0); w <- w / sum(w); L <- length(w)
-    mn <- rep(as.numeric(g$mean), length.out = L)
-    sc <- rep(as.numeric(g$scale), length.out = L)
-    cj <- sample.int(L, N, replace = TRUE, prob = w)
-    vals <- mn[cj]
-    nz <- which(sc[cj] > 0)
-    if (length(nz)) {
-      sgn <- ifelse(stats::runif(length(nz)) < 0.5, -1, 1)
-      vals[nz] <- vals[nz] + sc[cj[nz]] * sgn * stats::rexp(length(nz))
-    }
-    return(matrix(vals, nsamp, m))
-  }
-  if (inherits(g, "unimix")) {
-    w <- pmax(as.numeric(g$pi), 0); w <- w / sum(w); L <- length(w)
-    lo <- pmin(as.numeric(g$a), as.numeric(g$b))
-    hi <- pmax(as.numeric(g$a), as.numeric(g$b))
-    cj <- sample.int(L, N, replace = TRUE, prob = w)
-    vals <- ifelse(hi[cj] > lo[cj], stats::runif(N, min = lo[cj], max = hi[cj]), lo[cj])
-    return(matrix(vals, nsamp, m))
-  }
-  if (inherits(g, "tnormalmix")) {
-    w <- pmax(as.numeric(g$pi), 0); w <- w / sum(w); L <- length(w)
-    mn <- rep(as.numeric(g$mean), length.out = L)
-    sd <- rep(as.numeric(g$sd), length.out = L)
-    lo <- rep(as.numeric(g$a), length.out = L)
-    hi <- rep(as.numeric(g$b), length.out = L)
-    cj <- sample.int(L, N, replace = TRUE, prob = w)
-    vals <- mn[cj]
-    nz <- which(sd[cj] > 0 & hi[cj] > lo[cj])
-    if (length(nz)) {
-      k_idx <- cj[nz]
-      al <- (lo[k_idx] - mn[k_idx]) / sd[k_idx]
-      bl <- (hi[k_idx] - mn[k_idx]) / sd[k_idx]
-      pa <- stats::pnorm(al); pb <- stats::pnorm(bl)
-      u <- pa + (pb - pa) * stats::runif(length(nz))
-      z <- stats::qnorm(pmin(pmax(u, .Machine$double.eps), 1 - .Machine$double.eps))
-      vals[nz] <- pmin(pmax(mn[k_idx] + sd[k_idx] * z, lo[k_idx]), hi[k_idx])
-    }
-    return(matrix(vals, nsamp, m))
-  }
-  if (!is.null(fallback_fn) && !is.null(g)) {
-    fb <- tryCatch(
-      fallback_fn(x = rep(0, m), s = rep(Inf, m), g_init = g, fix_g = TRUE, output = "posterior_sampler"),
-      error = function(e) NULL
-    )
-    if (!is.null(fb) && is.function(fb$posterior_sampler)) {
-      return(fb$posterior_sampler(nsamp))
-    }
-  }
-  pr <- .veb_prior_summary(g)
-  sd0 <- if (is.finite(pr$var) && pr$var > 0) sqrt(pr$var) else 0
-  if (sd0 == 0) return(matrix(pr$mean, nsamp, m))
-  matrix(stats::rnorm(N, pr$mean, sd0), nsamp, m)
+  stop("Unsupported fitted prior class: ", paste(class(g), collapse = "/"), call. = FALSE)
 }
 
 ## Signed normal-mixture lfsr from posterior component weights & parameters
@@ -349,7 +248,6 @@
   k <- nrow(Phi_resp)
   if (mode == 0) return(pmin(pmax(Phi_resp[, 1L], 0), 1))
   if (mode > 0) return(rep(0, k))
-  ## mode < 0: theta_j = mode + s_tilde[j] * Z, Z ~ N(-t_jl, 1) truncated to [0, Inf)
   c_cut <- (-mode) / s_tilde
   p_pos <- numeric(k)
   for (l in seq_along(grid)) {
@@ -376,7 +274,6 @@
     } else if (length(nz) == 1L) {
       out[i] <- lfsr_coef[nz[1L]]
     } else if ((prior_nonneg || prior_nonpos) && (all(row_i[nz] > 0) || all(row_i[nz] < 0))) {
-      ## Same-signed non-zero sum of independent one-sided variables: 0 iff every active term is 0
       out[i] <- if (anyNA(lfsr_coef[nz])) NA_real_ else prod(pmin(pmax(lfsr_coef[nz], 0), 1))
     } else if (psd[i] > 0) {
       p_pos <- stats::pnorm(0, mean = pm[i], sd = psd[i], lower.tail = FALSE)
@@ -389,47 +286,39 @@
   out
 }
 
-## Native Variational EM for normal, point_normal, and normal_scale_mixture
+## Exact Variational EM for normal, point_normal, and normal_scale_mixture
 .veb_fit_normal_family <- function(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
-                                   c0, ll_mode, family, mode, scale, g_init, fix_g,
-                                   init, ridge, maxiter, tol, need_sampler) {
+                                   c0, ll_mode, family, mode, scale, g_init, g_norm,
+                                   fix_g, is_diag, init, ridge, maxiter, tol, need_sampler) {
   k <- length(a_act)
   s_tilde <- 1 / sqrt(a_act)
   s2_tilde <- 1 / a_act
-  mu0 <- if (init == "ridge") .veb_ridge_solve(G_act, b_act, ridge) else rep(0, k)
+  mu0 <- if (fix_g && is_diag) rep(0, k) else if (init == "ridge") .veb_ridge_solve(G_act, b_act, ridge) else rep(0, k)
   sigma2_min <- 1e-16 * min(s2_tilde)
+  eff_maxiter <- if (fix_g && is_diag) 1L else maxiter
 
   if (family %in% c("point_normal", "normal")) {
     is_pn <- identical(family, "point_normal")
-    if (!is.null(g_init) && !inherits(g_init, "normalmix")) {
-      stop("For ", family, ", `g_init` must be of class \"normalmix\".", call. = FALSE)
-    }
     scale_fixed <- !identical(scale, "estimate")
     if (fix_g) {
-      if (length(g_init$sd) == 1L) {
-        pi0 <- if (g_init$sd[1L] == 0) 1 else 0
-        sigma2 <- g_init$sd[1L]^2
-      } else {
-        pi0 <- g_init$pi[1L]
-        sigma2 <- g_init$sd[2L]^2
-      }
+      pi0 <- g_norm$pi0
+      sigma2 <- g_norm$sigma2
       if (pi0 >= 1 || sigma2 <= 0) {
-        g_out <- if (fix_g) g_init else if (is_pn) .veb_normmix_g(c(1, 0), mode, c(0, 0)) else .veb_normmix_g(1, mode, 0)
         return(list(mu_act = rep(0, k), va_act = rep(0, k), lfsr_act = rep(if (mode == 0) 1 else 0, k),
-                    g = g_out, elbo = ll_mode, trace = ll_mode, n_iter = 0L,
+                    g = g_init, elbo = ll_mode, trace = ll_mode, n_iter = 0L,
                     sampler_act = if (need_sampler) function(ns) matrix(mode, ns, k) else NULL))
       }
     } else {
-      pi0 <- if (!is_pn) 0 else if (!is.null(g_init) && length(g_init$pi) >= 2L) {
-        min(max(g_init$pi[1L], 1e-8), 1 - 1e-8)
+      pi0 <- if (!is_pn) 0 else if (!is.null(g_norm)) {
+        min(max(g_norm$pi0, 1e-8), 1 - 1e-8)
       } else 0.5
       if (scale_fixed) {
         if (!is.numeric(scale) || length(scale) != 1L || !is.finite(scale) || scale <= 0) {
           stop("For ", family, ", `scale` must be \"estimate\" or a positive scalar.", call. = FALSE)
         }
         sigma2 <- as.numeric(scale)^2
-      } else if (!is.null(g_init) && max(g_init$sd) > 0) {
-        sigma2 <- max(g_init$sd)^2
+      } else if (!is.null(g_norm) && g_norm$sigma2 > 0) {
+        sigma2 <- g_norm$sigma2
       } else {
         sigma2 <- max(mean(mu0^2), mean((b_act / a_act)^2), mean(s2_tilde))
       }
@@ -456,7 +345,9 @@
         m_c <- shrk * z_j; v_c <- shrk * v_j
         pm_j <- p1 * m_c
         pv_j <- p1 * (v_c + (1 - p1) * (m_c^2))
-        nkl_v[j] <- logm + 0.5 * (log(2 * pi * v_j) + ((z_j - pm_j)^2 + pv_j) / v_j)
+        ## Cancellation-free (z_j - pm_j)^2: note z_j - m_c = (v_j / tot_v) * z_j
+        dz_j <- (1 - p1) * z_j + p1 * (v_j / tot_v) * z_j
+        nkl_v[j] <- logm + 0.5 * (log(2 * pi * v_j) + (dz_j^2 + pv_j) / v_j)
         if (pm_j != mu_old) {
           r_g <- r_g - G_act[, j] * (pm_j - mu_old)
           mu_v[j] <- pm_j
@@ -473,7 +364,7 @@
     g_changed <- FALSE
     st <- NULL
 
-    for (it in seq_len(maxiter)) {
+    for (it in seq_len(eff_maxiter)) {
       mu_prev <- mu_act
       ord_j <- if (it %% 2L == 1L) seq_len(k) else rev(seq_len(k))
       st <- estep_pn(mu_act, pi0, sigma2, ord_j)
@@ -502,7 +393,7 @@
       }
       trace <- c(trace, bound)
       if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
-          max(abs(mu_act - mu_prev)) <= tol * (max(max(abs(mu_act)), max(s_tilde)))) break
+          max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) break
     }
 
     if (!fix_g && g_changed) {
@@ -545,12 +436,9 @@
   }
 
   ## normal_scale_mixture ("scale_normal", "ash")
-  if (!is.null(g_init) && !inherits(g_init, "normalmix")) {
-    stop("For normal_scale_mixture, `g_init` must be of class \"normalmix\".", call. = FALSE)
-  }
   if (fix_g) {
-    sd_grid <- as.numeric(g_init$sd)
-    w <- as.numeric(g_init$pi)
+    sd_grid <- g_norm$sd_grid
+    w <- g_norm$w
   } else if (!identical(scale, "estimate")) {
     if (!is.numeric(scale) || any(!is.finite(scale)) || any(scale < 0) || all(scale == 0)) {
       stop("`scale` must be \"estimate\" or a numeric vector of non-negative scales (at least one > 0).", call. = FALSE)
@@ -558,9 +446,9 @@
     sd_grid <- sort(unique(c(0, as.numeric(scale))))
     w <- rep(1 / length(sd_grid), length(sd_grid))
     w[1L] <- 0.5; w[-1L] <- 0.5 / (length(sd_grid) - 1L)
-  } else if (!is.null(g_init)) {
-    sd_grid <- as.numeric(g_init$sd)
-    w <- pmax(as.numeric(g_init$pi), 1e-12); w <- w / sum(w)
+  } else if (!is.null(g_norm)) {
+    sd_grid <- g_norm$sd_grid
+    w <- pmax(g_norm$w, 1e-12); w <- w / sum(w)
   } else {
     sd_grid <- .veb_default_sd_grid(pmax(abs(b_act / a_act), abs(mu0)), s_tilde)
     w <- c(0.5, rep(0.5 / (length(sd_grid) - 1L), length(sd_grid) - 1L))
@@ -589,8 +477,11 @@
       shrk <- sig2_grid / tot_v
       m_vec <- shrk * z_j; v_vec <- shrk * v_j
       pm_j <- sum(phi * m_vec)
-      pv_j <- max(sum(phi * (v_vec + m_vec^2)) - pm_j^2, 0)
-      nkl_v[j] <- logm + 0.5 * (log(2 * pi * v_j) + ((z_j - pm_j)^2 + pv_j) / v_j)
+      ## Cancellation-free total variance: E[Var(theta|l)] + Var(E[theta|l])
+      pv_j <- sum(phi * (v_vec + (m_vec - pm_j)^2))
+      ## Cancellation-free z_j - pm_j = sum_l phi_l (v_j / tot_v_l) z_j
+      dz_j <- sum(phi * (v_j / tot_v)) * z_j
+      nkl_v[j] <- logm + 0.5 * (log(2 * pi * v_j) + (dz_j^2 + pv_j) / v_j)
       if (pm_j != mu_old) {
         r_g <- r_g - G_act[, j] * (pm_j - mu_old)
         mu_v[j] <- pm_j
@@ -607,7 +498,7 @@
   g_changed <- FALSE
   st <- NULL
 
-  for (it in seq_len(maxiter)) {
+  for (it in seq_len(eff_maxiter)) {
     mu_prev <- mu_act
     ord_j <- if (it %% 2L == 1L) seq_len(k) else rev(seq_len(k))
     st <- estep_nsm(mu_act, w, ord_j)
@@ -623,7 +514,7 @@
     }
     trace <- c(trace, bound)
     if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
-          max(abs(mu_act - mu_prev)) <= tol * (max(max(abs(mu_act)), max(s_tilde)))) break
+        max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) break
   }
 
   if (!fix_g && g_changed) {
@@ -664,22 +555,21 @@
        sampler_act = sampler_fn)
 }
 
-## Native Variational EM for point_exponential and scale_exponential
+## Exact Variational EM for point_exponential and scale_exponential
 .veb_fit_exp_family <- function(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
-                                c0, ll_mode, family, mode, scale, g_init, fix_g,
-                                init, ridge, maxiter, tol, need_sampler) {
+                                c0, ll_mode, family, mode, scale, g_init, g_norm,
+                                fix_g, is_diag, init, ridge, maxiter, tol, need_sampler) {
   k <- length(a_act)
   s_tilde <- 1 / sqrt(a_act)
-  mu0 <- if (init == "ridge") pmax(.veb_ridge_solve(G_act, b_act, ridge), 0) else rep(0, k)
+  mu0 <- if (fix_g && is_diag) rep(0, k) else if (init == "ridge") pmax(.veb_ridge_solve(G_act, b_act, ridge), 0) else rep(0, k)
   tau_min <- 1e-10 * min(s_tilde)
-
-  g_norm <- if (!is.null(g_init)) .veb_normalize_expmix_g(g_init) else NULL
+  eff_maxiter <- if (fix_g && is_diag) 1L else maxiter
 
   if (identical(family, "point_exponential")) {
     scale_fixed <- !identical(scale, "estimate")
     if (fix_g) {
       if (length(g_norm$grid) > 1L) {
-        stop("For point_exponential with `fix_g = TRUE`, `g_init` must have at most one positive exponential scale.", call. = FALSE)
+        stop("For `prior_family = \"point_exponential\"` with `fix_g = TRUE`, `g_init` must have at most one positive exponential scale.", call. = FALSE)
       }
       pi0 <- g_norm$pi0; tau <- g_norm$grid[1L]
       if (pi0 >= 1) {
@@ -711,14 +601,17 @@
         lw0 <- if (pi0_v > 0) log(pi0_v) + cmp$ll[1L, 1L] else -Inf
         lw1 <- if (pi0_v < 1) log1p(-pi0_v) + cmp$ll[1L, 2L] else -Inf
         mx <- max(lw0, lw1); logm <- mx + log(exp(lw0 - mx) + exp(lw1 - mx))
-        p1 <- exp(lw1 - logm); pm_j <- p1 * s_j * cmp$h[1L, 1L]
-        pv_j <- max(p1 * (s_j^2) * cmp$m2[1L, 1L] - pm_j^2, 0)
+        p1 <- exp(lw1 - logm); q0 <- 1 - p1
+        h1 <- cmp$h[1L, 1L]; v1 <- cmp$v[1L, 1L]
+        pm_j <- p1 * s_j * h1
+        ## Cancellation-free total variance: s_j^2 * (p1 * v1 + p1 * q0 * h1^2)
+        pv_j <- (s_j^2) * p1 * (v1 + q0 * (h1^2))
         nkl_v[j] <- logm + 0.5 * (log(2 * pi * s_j^2) + ((z_j - pm_j)^2 + pv_j) / (s_j^2))
         if (pm_j != mu_old) {
           r_g <- r_g - G_act[, j] * (pm_j - mu_old)
           mu_v[j] <- pm_j
         }
-        va_v[j] <- pv_j; q0_v[j] <- 1 - p1; zl_v[j] <- z_j
+        va_v[j] <- pv_j; q0_v[j] <- q0; zl_v[j] <- z_j
       }
       fit_obs <- as.vector(Phi_obs_act %*% mu_v)
       bnd <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
@@ -730,7 +623,7 @@
     g_changed <- FALSE
     st <- NULL
 
-    for (it in seq_len(maxiter)) {
+    for (it in seq_len(eff_maxiter)) {
       mu_prev <- mu_act
       ord_j <- if (it %% 2L == 1L) seq_len(k) else rev(seq_len(k))
       st <- estep_pe(mu_act, pi0, tau, ord_j)
@@ -754,7 +647,7 @@
       }
       trace <- c(trace, bound)
       if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
-          max(abs(mu_act - mu_prev)) <= tol * (max(max(abs(mu_act)), max(s_tilde)))) break
+          max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) break
     }
 
     if (!fix_g && g_changed) {
@@ -780,10 +673,8 @@
         for (j in seq_len(k)) {
           nz <- stats::runif(ns) < p1_s[j]
           if (any(nz)) {
-            tj <- st_sd[j] / tau_s - zl[j] / st_sd[j]
-            logp <- stats::pnorm(tj, lower.tail = FALSE, log.p = TRUE) + log(stats::runif(sum(nz)))
-            zp <- stats::qnorm(logp, lower.tail = FALSE, log.p = TRUE)
-            out[nz, j] <- md + st_sd[j] * pmax(zp - tj, 0)
+            tj <- rep(st_sd[j] / tau_s - zl[j] / st_sd[j], sum(nz))
+            out[nz, j] <- md + st_sd[j] * .expmix_sample_trunc_norm(tj)
           }
         }
         out
@@ -830,8 +721,12 @@
       lw <- log_w + as.numeric(cmp$ll[1L, ])
       mx <- max(lw); logm <- mx + log(sum(exp(lw - mx)))
       phi <- exp(lw - logm)
-      pm_j <- s_j * sum(phi[-1L] * cmp$h[1L, ])
-      pv_j <- max((s_j^2) * sum(phi[-1L] * cmp$m2[1L, ]) - pm_j^2, 0)
+      h_vec <- as.numeric(cmp$h[1L, ]); v_vec <- as.numeric(cmp$v[1L, ])
+      hbar <- sum(phi[-1L] * h_vec)
+      pm_j <- s_j * hbar
+      ## Cancellation-free total variance: E[Var(Z|l)] + Var(E[Z|l])
+      vz <- sum(phi[-1L] * v_vec) + phi[1L] * (hbar^2) + sum(phi[-1L] * ((h_vec - hbar)^2))
+      pv_j <- (s_j^2) * vz
       nkl_v[j] <- logm + 0.5 * (log(2 * pi * s_j^2) + ((z_j - pm_j)^2 + pv_j) / (s_j^2))
       if (pm_j != mu_old) {
         r_g <- r_g - G_act[, j] * (pm_j - mu_old)
@@ -849,7 +744,7 @@
   g_changed <- FALSE
   st <- NULL
 
-  for (it in seq_len(maxiter)) {
+  for (it in seq_len(eff_maxiter)) {
     mu_prev <- mu_act
     ord_j <- if (it %% 2L == 1L) seq_len(k) else rev(seq_len(k))
     st <- estep_se(mu_act, w, ord_j)
@@ -865,7 +760,7 @@
     }
     trace <- c(trace, bound)
     if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
-          max(abs(mu_act - mu_prev)) <= tol * (max(max(abs(mu_act)), max(s_tilde)))) break
+        max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) break
   }
 
   if (!fix_g && g_changed) {
@@ -894,9 +789,7 @@
         nz <- cj > 1L
         if (any(nz)) {
           tj <- st_sd[j] / gr[cj[nz] - 1L] - zl[j] / st_sd[j]
-          logp <- stats::pnorm(tj, lower.tail = FALSE, log.p = TRUE) + log(stats::runif(sum(nz)))
-          zp <- stats::qnorm(logp, lower.tail = FALSE, log.p = TRUE)
-          out[nz, j] <- md + st_sd[j] * pmax(zp - tj, 0)
+          out[nz, j] <- md + st_sd[j] * .expmix_sample_trunc_norm(tj)
         }
       }
       out
@@ -908,157 +801,16 @@
        sampler_act = sampler_fn)
 }
 
-## Build a clean `ebnm` wrapper respecting family-specific `mode` / `scale` signatures
-.veb_make_ebnm_fn <- function(prior_family, mode, scale, mode_missing, scale_missing, dots) {
-  if (is.function(prior_family)) return(prior_family)
-  fam <- prior_family
-  md <- if (identical(fam, "generalized_binary") && mode_missing) "estimate" else mode
-  sc <- if (identical(fam, "generalized_binary") && scale_missing) 0.2 else scale
-  pass_mode <- !(fam %in% c("flat", "npmle"))
-  pass_scale <- !(fam %in% c("flat", "point_mass"))
-
-  function(x, s, g_init = NULL, fix_g = FALSE, output = ebnm::ebnm_output_default()) {
-    args <- list(x = x, s = s, prior_family = fam, g_init = g_init, fix_g = isTRUE(fix_g), output = output)
-    if (!isTRUE(fix_g)) {
-      if (pass_mode) args$mode <- md
-      if (pass_scale) args$scale <- sc
-    }
-    do.call(ebnm::ebnm, c(args, dots))
-  }
-}
-
-## Generic colored-CAVI backend for arbitrary `ebnm` prior families or custom functions
-.veb_fit_generic_ebnm <- function(G, active, a_act, b_act, x_obs, w_obs, Phi_obs_act,
-                                  c0, ebnm_fn, g_init, fix_g,
-                                  init, ridge, nonneg_hint, maxiter, tol, need_sampler) {
-  k <- length(active)
-  G_act <- G[active, active, drop = FALSE]
-  s_tilde <- 1 / sqrt(a_act)
-  groups_rel <- .veb_color_gram(G_act, seq_len(k))
-
-  call_safe <- function(x_in, s_in, g_in, fg, want_sampler = FALSE) {
-    if (isTRUE(fg) && !is.null(g_in)) {
-      pm0 <- .veb_prior_summary(g_in)
-      if (pm0$known && is.finite(pm0$var) && pm0$var == 0) {
-        m0 <- pm0$mean; n_i <- length(x_in)
-        return(list(
-          pm = rep(m0, n_i), pv = rep(0, n_i), lfsr = rep(if (m0 == 0) 1 else 0, n_i),
-          ll = sum(stats::dnorm(x_in, mean = m0, sd = s_in, log = TRUE)),
-          fitted_g = g_in,
-          sampler = if (want_sampler) function(ns) matrix(m0, ns, n_i) else NULL
-        ))
-      }
-    }
-    req <- c("posterior_mean", "posterior_sd", "posterior_second_moment",
-             "lfsr", "fitted_g", "log_likelihood")
-    if (want_sampler) req <- c(req, "posterior_sampler")
-    fit <- suppressWarnings(
-      ebnm_fn(x = as.numeric(x_in), s = as.numeric(s_in),
-              g_init = g_in, fix_g = fg, output = req)
-    )
-    pm <- as.numeric(fit$posterior$mean)
-    m2 <- if (!is.null(fit$posterior$second_moment)) {
-      as.numeric(fit$posterior$second_moment)
-    } else {
-      pm^2 + as.numeric(fit$posterior$sd)^2
-    }
-    lfsr <- if (!is.null(fit$posterior$lfsr)) as.numeric(fit$posterior$lfsr) else rep(NA_real_, length(pm))
-    list(pm = pm, pv = pmax(m2 - pm^2, 0), lfsr = lfsr,
-         ll = as.numeric(fit$log_likelihood), fitted_g = fit$fitted_g,
-         sampler = fit$posterior_sampler)
-  }
-
-  mu_act <- if (init == "ridge") .veb_ridge_solve(G_act, b_act, ridge) else rep(0, k)
-  if (nonneg_hint) mu_act <- pmax(mu_act, 0)
-  va_act <- rep(0, k); lfsr_act <- rep(NA_real_, k)
-
-  g_curr <- if (fix_g || !is.null(g_init)) {
-    g_init
-  } else {
-    call_safe(b_act / a_act, s_tilde, NULL, FALSE)$fitted_g
-  }
-
-  sweep_once <- function(mu_v, va_v, g_v, want_samplers = FALSE) {
-    neg_kl <- numeric(length(groups_rel))
-    samplers <- if (want_samplers) vector("list", length(groups_rel)) else NULL
-    lfsr_v <- rep(NA_real_, k)
-    for (ci in seq_along(groups_rel)) {
-      idx <- groups_rel[[ci]]
-      pred <- as.vector(G_act[idx, , drop = FALSE] %*% mu_v)
-      z_c <- mu_v[idx] + (b_act[idx] - pred) / a_act[idx]
-      res <- call_safe(z_c, s_tilde[idx], g_v, TRUE, want_sampler = want_samplers)
-      mu_v[idx] <- res$pm; va_v[idx] <- res$pv; lfsr_v[idx] <- res$lfsr
-      neg_kl[ci] <- res$ll + 0.5 * sum(log(2 * pi * s_tilde[idx]^2) +
-                                         ((z_c - res$pm)^2 + res$pv) / s_tilde[idx]^2)
-      if (want_samplers) samplers[[ci]] <- res$sampler
-    }
-    fit_obs <- as.vector(Phi_obs_act %*% mu_v)
-    elbo <- c0 - 0.5 * (sum(w_obs * (x_obs - fit_obs)^2) + sum(a_act * va_v)) + sum(neg_kl)
-    list(mu = mu_v, va = va_v, lfsr = lfsr_v, elbo = elbo, samplers = samplers)
-  }
-
-  st <- sweep_once(mu_act, va_act, g_curr)
-  mu_act <- st$mu; va_act <- st$va; lfsr_act <- st$lfsr; elbo_curr <- st$elbo
-  trace <- elbo_curr
-
-  for (it in seq_len(maxiter)) {
-    prev <- elbo_curr; mu_prev <- mu_act
-    st <- sweep_once(mu_act, va_act, g_curr)
-    mu_act <- st$mu; va_act <- st$va; lfsr_act <- st$lfsr; elbo_curr <- st$elbo
-    if (!fix_g) {
-      z_act <- mu_act + (b_act - as.vector(G_act %*% mu_act)) / a_act
-      g_prop <- call_safe(z_act, s_tilde, NULL, FALSE)$fitted_g
-      cand <- sweep_once(mu_act, va_act, g_prop)
-      if (is.finite(cand$elbo) && cand$elbo >= elbo_curr - 1e-10) {
-        g_curr <- g_prop; mu_act <- cand$mu; va_act <- cand$va
-        lfsr_act <- cand$lfsr; elbo_curr <- cand$elbo
-      }
-    }
-    trace <- c(trace, elbo_curr)
-    elbo_conv <- if (is.finite(elbo_curr) && is.finite(prev)) {
-      abs(elbo_curr - prev) < tol * (1 + abs(elbo_curr))
-    } else TRUE
-    if (elbo_conv && max(abs(mu_act - mu_prev)) <= tol * (max(max(abs(mu_act)), max(s_tilde)))) break
-  }
-
-  ## Check null-like prior strictly inside the prior family G via `ebnm_fn` itself
-  if (!fix_g) {
-    g_zero_cand <- tryCatch(call_safe(rep(0, k), s_tilde, NULL, FALSE)$fitted_g, error = function(e) NULL)
-    if (!is.null(g_zero_cand)) {
-      cand0 <- tryCatch(sweep_once(rep(0, k), rep(0, k), g_zero_cand), error = function(e) NULL)
-      if (!is.null(cand0) && is.finite(cand0$elbo) && cand0$elbo > elbo_curr + 1e-12) {
-        g_curr <- g_zero_cand
-        mu_act <- cand0$mu; va_act <- cand0$va; lfsr_act <- cand0$lfsr
-        elbo_curr <- cand0$elbo
-        trace <- c(trace, elbo_curr)
-      }
-    }
-  }
-
-  sampler_fn <- if (need_sampler) {
-    st_s <- sweep_once(mu_act, va_act, g_curr, want_samplers = TRUE)
-    grps <- groups_rel; smps <- st_s$samplers
-    function(ns) {
-      out <- matrix(0, ns, k)
-      for (ci in seq_along(grps)) out[, grps[[ci]]] <- smps[[ci]](ns)
-      out
-    }
-  } else NULL
-
-  list(mu_act = mu_act, va_act = va_act, lfsr_act = lfsr_act,
-       g = g_curr, elbo = elbo_curr, trace = trace, n_iter = length(trace),
-       sampler_act = sampler_fn)
-}
-
 #' Variational empirical Bayes linear regression (`veb_reg`)
 #'
 #' @description
 #' Fits the known-variance empirical Bayes multiple linear regression model
 #' \deqn{x_i = (\Phi \theta)_i + \varepsilon_i, \quad \varepsilon_i \sim N(0, s_i^2), \quad \theta_j \stackrel{\mathrm{iid}}{\sim} g \in \mathcal{G}}
-#' via mean-field variational EM \eqn{q(\theta) = \prod_{j=1}^d q_j(\theta_j)}
+#' via exact mean-field variational EM \eqn{q(\theta) = \prod_{j=1}^d q_j(\theta_j)}
 #' (Kim, Wang, Carbonetto & Stephens, 2024). Updating each coordinate
-#' \eqn{q_j(\theta_j)} reduces to a scalar empirical Bayes normal-means (EBNM)
-#' problem on partial residuals.
+#' \eqn{q_j(\theta_j)} reduces to a closed-form scalar empirical Bayes
+#' normal-means (EBNM) posterior on partial residuals, and updating \eqn{g}
+#' maximizes \eqn{\mathcal{F}_{\mathrm{VEB}}(q, g)} in closed form.
 #'
 #' The interface mirrors [ebnm::ebnm()]: `veb_reg()` returns an object of class
 #' `c("veb_reg", "ebnm", "list")` whose `posterior` reports marginal moments of
@@ -1074,20 +826,16 @@
 #'   and are interpolated through \eqn{\Phi \theta}.
 #' @param Phi Numeric (or `Matrix`) design/basis matrix of dimension
 #'   \eqn{T \times d}.
-#' @param prior_family Prior family for the regression coefficients
-#'   \eqn{\theta_j}: either a character string naming a prior family—such as
-#'   `"point_normal"`, `"point_exponential"`, `"normal_scale_mixture"` (or
-#'   aliases `"scale_normal"`, `"ash"`), `"scale_exponential"`, `"normal"`,
-#'   `"point_laplace"`, `"generalized_binary"`, `"unimodal"`,
-#'   `"unimodal_symmetric"`, `"unimodal_nonnegative"`,
-#'   `"unimodal_nonpositive"`, `"horseshoe"`, `"npmle"`, `"flat"`, or
-#'   `"point_mass"`—or a custom `ebnm`-style function
-#'   `function(x, s, g_init, fix_g, output)`.
-#' @param mode Prior mode (numeric scalar, default `0`, or `"estimate"` for
-#'   `ebnm` families supporting an estimated mode).
-#' @param scale Either `"estimate"` (default) or positive prior scale(s).
-#' @param g_init Optional initial prior object (e.g. `"normalmix"` or
-#'   `"gammamix"` from a previous fit). Required when `fix_g = TRUE`.
+#' @param prior_family Exact variational-EM prior family for the regression
+#'   coefficients \eqn{\theta_j}: one of `"point_normal"`, `"point_exponential"`,
+#'   `"normal_scale_mixture"` (aliases `"scale_normal"`, `"ash"`),
+#'   `"scale_exponential"`, or `"normal"`.
+#' @param mode Finite numeric scalar giving the prior mode (default `0`; ignored
+#'   when `fix_g = TRUE`, where `g_init` specifies the prior).
+#' @param scale Either `"estimate"` (default) or positive prior scale(s)
+#'   (ignored when `fix_g = TRUE`).
+#' @param g_init Optional initial prior object (`"normalmix"` or `"gammamix"`).
+#'   Required when `fix_g = TRUE`.
 #' @param fix_g Logical; if `TRUE`, hold `g_init` fixed and run only the
 #'   variational E-step.
 #' @param output Character vector of requested outputs, following
@@ -1098,9 +846,9 @@
 #' @param ridge Relative ridge penalty used when `init = "ridge"` (default
 #'   `0.05`).
 #' @param maxiter Maximum number of variational EM iterations (default `100L`).
-#' @param tol Relative ELBO convergence tolerance (default `1e-7`).
-#' @param ... Additional arguments passed to [ebnm::ebnm()] when using a generic
-#'   `ebnm` prior family.
+#' @param tol Relative convergence tolerance (default `1e-7`).
+#' @param ... Additional arguments passed to [ebnm::ebnm()] or
+#'   [ebnm_scale_exponential()] on orthogonal designs when `fix_g = FALSE`.
 #'
 #' @return An object of class `c("veb_reg", "ebnm", "list")` containing (as
 #'   requested by `output`):
@@ -1139,10 +887,8 @@ veb_reg <- function(x,
                     Phi,
                     prior_family = c(
                       "point_normal", "point_exponential",
-                      "normal_scale_mixture", "scale_normal", "scale_exponential",
-                      "normal", "point_laplace", "generalized_binary",
-                      "unimodal", "unimodal_symmetric", "unimodal_nonnegative",
-                      "unimodal_nonpositive", "horseshoe", "npmle", "flat", "point_mass", "ash"
+                      "normal_scale_mixture", "scale_normal", "ash",
+                      "scale_exponential", "normal"
                     ),
                     mode = 0,
                     scale = "estimate",
@@ -1154,9 +900,9 @@ veb_reg <- function(x,
                     maxiter = 100L,
                     tol = 1e-7,
                     ...) {
-  mode_missing <- missing(mode)
-  scale_missing <- missing(scale)
   init <- match.arg(init)
+  prior_family <- match.arg(prior_family)
+  if (prior_family %in% c("scale_normal", "ash")) prior_family <- "normal_scale_mixture"
   if (is.null(output)) output <- ebnm::ebnm_output_default()
   if (inherits(Phi, "Matrix")) Phi <- as.matrix(Phi)
   if (!is.matrix(Phi) || !is.numeric(Phi) || nrow(Phi) < 1L || ncol(Phi) < 1L || any(!is.finite(Phi))) {
@@ -1187,16 +933,15 @@ veb_reg <- function(x,
   if (fix_g && is.null(g_init)) {
     stop("`fix_g = TRUE` requires `g_init`.", call. = FALSE)
   }
-
-  custom_fn <- is.function(prior_family)
-  if (!custom_fn) {
-    prior_family <- match.arg(prior_family)
-    if (prior_family %in% c("scale_normal", "ash")) prior_family <- "normal_scale_mixture"
+  if (!fix_g && (!is.numeric(mode) || length(mode) != 1L || !is.finite(mode))) {
+    stop("`mode` must be a single finite numeric scalar.", call. = FALSE)
   }
-  dots <- list(...)
-  generic_ebnm_fn <- if (custom_fn || !(prior_family %in% c("scale_exponential"))) {
-    .veb_make_ebnm_fn(prior_family, mode, scale, mode_missing, scale_missing, dots)
+
+  is_exp_fam <- prior_family %in% c("point_exponential", "scale_exponential")
+  g_norm <- if (!is.null(g_init)) {
+    if (is_exp_fam) .veb_normalize_expmix_g(g_init) else .veb_normalize_normmix_g(g_init, prior_family, fix_g)
   } else NULL
+  md <- if (fix_g) g_norm$mode else as.numeric(mode)
 
   x_obs <- x[obs]; s_obs <- s[obs]; w_obs <- 1 / (s_obs^2)
   Phi_obs <- Phi[obs, , drop = FALSE]
@@ -1209,30 +954,18 @@ veb_reg <- function(x,
   active <- which(g_diag > 0 & is.finite(1 / g_diag))
   need_sampler <- "posterior_sampler" %in% output
 
-  native_families <- c("point_normal", "normal", "normal_scale_mixture",
-                       "point_exponential", "scale_exponential")
-  has_inf_sd <- fix_g && !is.null(g_init) && inherits(g_init, "normalmix") && any(!is.finite(g_init$sd))
-  use_native <- !custom_fn && !has_inf_sd && (prior_family %in% native_families) &&
-    (fix_g || (is.numeric(mode) && length(mode) == 1L && is.finite(mode)))
-
-  if (!custom_fn && (prior_family %in% native_families) && !use_native && !identical(mode, "estimate")) {
-    stop("`mode` must be a finite scalar (or \"estimate\" where supported).", call. = FALSE)
-  }
-
   ## Degenerate case: all columns of Phi vanish on observed locations
   if (length(active) == 0L) {
-    md <- if (is.numeric(mode) && length(mode) == 1L && is.finite(mode)) as.numeric(mode) else 0
     g_deg <- if (!is.null(g_init)) {
       g_init
-    } else if (!custom_fn && prior_family %in% c("point_exponential", "scale_exponential")) {
+    } else if (is_exp_fam) {
       .expmix_g(c(1, 0), 1, md)
-    } else if (!is.null(generic_ebnm_fn)) {
-      tryCatch(generic_ebnm_fn(0, 1, fix_g = FALSE, output = "fitted_g")$fitted_g,
-               error = function(e) .veb_normmix_g(1, md, 0))
+    } else if (identical(prior_family, "point_normal")) {
+      .veb_normmix_g(c(1, 0), md, c(0, 1))
     } else {
       .veb_normmix_g(1, md, 0)
     }
-    pr_deg <- .veb_prior_summary(g_deg, generic_ebnm_fn)
+    pr_deg <- .veb_prior_summary(g_deg)
     mu <- rep(pr_deg$mean, d); va <- rep(pr_deg$var, d); lf_c <- rep(pr_deg$lfsr, d)
     pm <- as.vector(Phi %*% mu); pv <- pmax(as.vector((Phi^2) %*% va), 0)
     ret <- list()
@@ -1254,9 +987,9 @@ veb_reg <- function(x,
       ret$log_likelihood <- structure(ll_zero, class = "logLik", nobs = sum(obs))
     }
     if (need_sampler) {
-      Phi_mat <- Phi; g_s <- g_deg; fb_s <- generic_ebnm_fn
+      Phi_mat <- Phi; g_s <- g_deg
       ret$posterior_sampler <- function(nsamp) {
-        .veb_sample_prior(g_s, nsamp, d, fb_s) %*% t(Phi_mat)
+        .veb_sample_prior(g_s, nsamp, d) %*% t(Phi_mat)
       }
     }
     ret$diagnostics <- list(elbo_trace = ll_zero, n_iter = 0L, ll_zero = ll_zero)
@@ -1266,115 +999,76 @@ veb_reg <- function(x,
   G_act <- G[active, active, drop = FALSE]
   a_act <- diag(G_act)
   Phi_obs_act <- Phi_obs[, active, drop = FALSE]
-
-  ## Fast exact decoupling when G_act is pairwise orthogonal
   is_diagonal <- .veb_is_diagonal_gram(G_act, a_act, tol = 1e-12)
-  diag_eligible <- is_diagonal && !custom_fn && prior_family %in% c(
-    "point_normal", "point_exponential", "normal_scale_mixture",
-    "scale_exponential", "normal", "point_laplace", "generalized_binary",
-    "unimodal", "unimodal_symmetric", "unimodal_nonnegative",
-    "unimodal_nonpositive", "npmle", "flat", "point_mass"
-  )
-  ## Note: ebnm_point_exponential omits lfsr when mode != 0, and ebnm_scale_exponential
-  ## requires 2+ components with scale[1] == 0; route those two cases to the native
-  ## solver (which is also 1-step exact on diagonal G_act).
-  if (diag_eligible && prior_family == "point_exponential") {
-    md_chk <- if (fix_g && !is.null(g_init) && inherits(g_init, "gammamix") && !is.null(g_init$shift)) {
-      g_init$shift[1L]
-    } else mode
-    if (!identical(as.numeric(md_chk), 0)) diag_eligible <- FALSE
-  }
-  if (diag_eligible && prior_family == "scale_exponential" && !is.null(g_init)) {
-    if (!inherits(g_init, "gammamix") || g_init$scale[1L] != 0) diag_eligible <- FALSE
+
+  ## On orthogonal designs with `fix_g = FALSE` (and mode == 0 for exponential
+  ## families), exact 1-D `ebnm` / `ebnm_scale_exponential` maximizes the decoupled
+  ## marginal likelihood directly in one call. When `fix_g = TRUE`, our native
+  ## 1-sweep E-step is already exact, cancellation-free, and handles arbitrary
+  ## component order and nonzero modes uniformly.
+  diag_ebnm <- is_diagonal && !fix_g && (!is_exp_fam || md == 0)
+  if (diag_ebnm && is_exp_fam && !is.null(g_init) && g_init$scale[1L] != 0) {
+    diag_ebnm <- FALSE
   }
 
-  if (diag_eligible) {
+  if (diag_ebnm) {
+    ## Estimate the 1-D prior g_hat via exact decoupled `ebnm` / `ebnm_scale_exponential`,
+    ## then evaluate posterior moments, ELBO, lfsr, and sampler via our 1-sweep
+    ## cancellation-free native E-step (avoiding upstream `m2 - mean^2` loss at tiny `s`).
     b_raw <- as.vector(crossprod(Phi_obs_act, w_obs * x_obs))
     z_orth <- b_raw / a_act
     s_orth <- 1 / sqrt(a_act)
-    req <- c("posterior_mean", "posterior_sd", "posterior_second_moment",
-             "lfsr", "fitted_g", "log_likelihood")
-    if (need_sampler) req <- c(req, "posterior_sampler")
+    g_in_1d <- if (!is.null(g_norm) && !is_exp_fam) g_norm$canon_g else g_init
     fit_1d <- if (identical(prior_family, "scale_exponential")) {
-      ebnm_scale_exponential(x = z_orth, s = s_orth, mode = mode, scale = scale,
-                             g_init = g_init, fix_g = fix_g, output = req, ...)
+      ebnm_scale_exponential(x = z_orth, s = s_orth, mode = md, scale = scale,
+                             g_init = g_in_1d, fix_g = FALSE, output = "fitted_g", ...)
     } else {
-      suppressWarnings(generic_ebnm_fn(x = z_orth, s = s_orth, g_init = g_init,
-                                       fix_g = fix_g, output = req))
+      ebnm::ebnm(x = z_orth, s = s_orth, prior_family = prior_family, mode = md,
+                 scale = scale, g_init = g_in_1d, fix_g = FALSE, output = "fitted_g", ...)
     }
-    mu_act <- as.numeric(fit_1d$posterior$mean)
-    m2_act <- if (!is.null(fit_1d$posterior$second_moment)) {
-      as.numeric(fit_1d$posterior$second_moment)
+    g_hat <- fit_1d$fitted_g
+    g_hat_norm <- if (is_exp_fam) .veb_normalize_expmix_g(g_hat) else .veb_normalize_normmix_g(g_hat, prior_family, TRUE)
+    x_obs_star <- if (md == 0) x_obs else x_obs - md * rowSums(Phi_obs_act)
+    b_act <- as.vector(crossprod(Phi_obs_act, w_obs * x_obs_star))
+    ll_mode <- if (md == 0) ll_zero else c0 - 0.5 * sum(w_obs * (x_obs_star^2))
+    res <- if (is_exp_fam) {
+      .veb_fit_exp_family(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
+                          c0, ll_mode, prior_family, md, scale, g_hat, g_hat_norm,
+                          TRUE, TRUE, init, ridge, 1L, tol, need_sampler)
     } else {
-      mu_act^2 + as.numeric(fit_1d$posterior$sd)^2
+      .veb_fit_normal_family(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
+                             c0, ll_mode, prior_family, md, scale, g_hat, g_hat_norm,
+                             TRUE, TRUE, init, ridge, 1L, tol, need_sampler)
     }
-    va_act <- pmax(m2_act - mu_act^2, 0)
-    lfsr_act <- if (!is.null(fit_1d$posterior$lfsr)) {
-      as.numeric(fit_1d$posterior$lfsr)
-    } else {
-      rep(NA_real_, length(active))
-    }
-    ll_1d_null <- -0.5 * sum(log(2 * pi * s_orth^2) + (z_orth / s_orth)^2)
-    elbo_val <- ll_zero + (as.numeric(fit_1d$log_likelihood) - ll_1d_null)
-    res <- list(
-      mu_act = mu_act, va_act = va_act, lfsr_act = lfsr_act,
-      g = fit_1d$fitted_g, elbo = elbo_val, trace = elbo_val, n_iter = 1L,
-      sampler_act = fit_1d$posterior_sampler
-    )
-  } else if (use_native) {
-    md <- if (fix_g && !is.null(g_init)) {
-      if (inherits(g_init, "gammamix")) {
-        if (is.null(g_init$shift)) 0 else as.numeric(g_init$shift[1L])
-      } else {
-        as.numeric(g_init$mean[1L])
-      }
-    } else {
-      as.numeric(mode)
-    }
+    res$mu_act <- md + res$mu_act
+    res$n_iter <- 1L
+  } else {
     x_obs_star <- if (md == 0) x_obs else x_obs - md * rowSums(Phi_obs_act)
     b_act <- as.vector(crossprod(Phi_obs_act, w_obs * x_obs_star))
     ll_mode <- if (md == 0) ll_zero else c0 - 0.5 * sum(w_obs * (x_obs_star^2))
 
-    res <- if (prior_family %in% c("point_exponential", "scale_exponential")) {
+    res <- if (is_exp_fam) {
       .veb_fit_exp_family(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
-                          c0, ll_mode, prior_family, md, scale, g_init, fix_g,
-                          init, ridge, as.integer(maxiter), tol, need_sampler)
+                          c0, ll_mode, prior_family, md, scale, g_init, g_norm,
+                          fix_g, is_diagonal, init, ridge, as.integer(maxiter), tol, need_sampler)
     } else {
       .veb_fit_normal_family(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
-                             c0, ll_mode, prior_family, md, scale, g_init, fix_g,
-                             init, ridge, as.integer(maxiter), tol, need_sampler)
+                             c0, ll_mode, prior_family, md, scale, g_init, g_norm,
+                             fix_g, is_diagonal, init, ridge, as.integer(maxiter), tol, need_sampler)
     }
     res$mu_act <- md + res$mu_act
-  } else {
-    b_act <- as.vector(crossprod(Phi_obs_act, w_obs * x_obs))
-    nn_hint <- !custom_fn && (prior_family %in% c("unimodal_nonnegative", "generalized_binary"))
-    res <- .veb_fit_generic_ebnm(G, active, a_act, b_act, x_obs, w_obs, Phi_obs_act,
-                                 c0, generic_ebnm_fn, g_init, fix_g,
-                                 init, ridge, nn_hint, as.integer(maxiter), tol, need_sampler)
   }
 
-  pr_sum <- .veb_prior_summary(res$g, generic_ebnm_fn)
-  inact_m <- if (pr_sum$known) pr_sum$mean else 0
-  inact_v <- if (pr_sum$known && !is.na(pr_sum$var)) pr_sum$var else 0
-  inact_lf <- if (pr_sum$known) pr_sum$lfsr else NA_real_
-
-  mu <- rep(inact_m, d)
-  va <- rep(inact_v, d)
-  lfsr_coef <- rep(inact_lf, d)
+  pr_sum <- .veb_prior_summary(res$g)
+  mu <- rep(pr_sum$mean, d)
+  va <- rep(pr_sum$var, d)
+  lfsr_coef <- rep(pr_sum$lfsr, d)
   mu[active] <- res$mu_act
   va[active] <- res$va_act
   lfsr_coef[active] <- res$lfsr_act
 
   pm <- as.vector(Phi %*% mu)
-  pv <- if (any(is.infinite(va))) {
-    fin <- is.finite(va)
-    pv_tmp <- if (any(fin)) pmax(as.vector((Phi[, fin, drop = FALSE]^2) %*% va[fin]), 0) else rep(0, T_n)
-    inf_rows <- rowSums(Phi[, !fin, drop = FALSE] != 0) > 0
-    pv_tmp[inf_rows] <- Inf
-    pv_tmp
-  } else {
-    pmax(as.vector((Phi^2) %*% va), 0)
-  }
+  pv <- pmax(as.vector((Phi^2) %*% va), 0)
 
   ret <- list()
   if ("data" %in% output) {
@@ -1409,12 +1103,12 @@ veb_reg <- function(x,
   if (need_sampler) {
     inact <- setdiff(seq_len(d), active)
     smp_act <- res$sampler_act
-    g_fit <- res$g; fb_fn <- generic_ebnm_fn
+    g_fit <- res$g
     Phi_mat <- Phi
     ret$posterior_sampler <- function(nsamp) {
       Theta <- matrix(0, nsamp, d)
       if (length(inact) > 0L) {
-        Theta[, inact] <- .veb_sample_prior(g_fit, nsamp, length(inact), fb_fn)
+        Theta[, inact] <- .veb_sample_prior(g_fit, nsamp, length(inact))
       }
       Theta[, active] <- smp_act(nsamp)
       Theta %*% t(Phi_mat)
@@ -1447,8 +1141,6 @@ veb_reg_generator <- function(Phi,
                               maxiter = 100L,
                               tol = 1e-7,
                               ...) {
-  mode_missing <- missing(mode)
-  scale_missing <- missing(scale)
   init <- match.arg(init)
   if (inherits(Phi, "Matrix")) Phi <- as.matrix(Phi)
   if (!is.matrix(Phi) || !is.numeric(Phi) || nrow(Phi) < 1L || ncol(Phi) < 1L || any(!is.finite(Phi))) {
@@ -1466,13 +1158,11 @@ veb_reg_generator <- function(Phi,
       }
       stop("`length(x)` (", length(x), ") must equal `nrow(Phi)` (", T_n, ").", call. = FALSE)
     }
-    call_args <- list(
+    do.call(veb_reg, c(list(
       x = x, s = s, Phi = Phi, prior_family = prior_family,
-      g_init = g_init, fix_g = fix_g, output = output,
-      init = init, ridge = ridge, maxiter = maxiter, tol = tol
-    )
-    if (!mode_missing) call_args$mode <- mode
-    if (!scale_missing) call_args$scale <- scale
-    do.call(veb_reg, c(call_args, dots))
+      mode = mode, scale = scale, g_init = g_init, fix_g = fix_g,
+      output = output, init = init, ridge = ridge,
+      maxiter = maxiter, tol = tol
+    ), dots))
   }
 }

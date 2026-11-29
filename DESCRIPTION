@@ -1,7 +1,7 @@
 Package: EBSmoothr
 Type: Package
 Title: Empirical Bayes Smoothing with Continuous, Spline, and Markov Priors
-Version: 0.6.1
+Version: 0.6.2
 Authors@R: c(
     person(
       "EBSmoothr", "Developers",

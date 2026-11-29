@@ -48,8 +48,8 @@ and are interpolated through \eqn{\Phi \theta}.}
 \item{prior_family}{Non-negative coefficient prior passed to \code{\link[=veb_reg]{veb_reg()}},
 default \code{"point_exponential"} (or \code{"scale_exponential"}).}
 
-\item{g_init}{Optional initial prior object (e.g. \code{"normalmix"} or
-\code{"gammamix"} from a previous fit). Required when \code{fix_g = TRUE}.}
+\item{g_init}{Optional initial prior object (\code{"normalmix"} or \code{"gammamix"}).
+Required when \code{fix_g = TRUE}.}
 
 \item{fix_g}{Logical; if \code{TRUE}, hold \code{g_init} fixed and run only the
 variational E-step.}
@@ -57,8 +57,8 @@ variational E-step.}
 \item{output}{Character vector of requested outputs, following
 \code{\link[ebnm:ebnm]{ebnm::ebnm_output_default()}} and \code{\link[ebnm:ebnm]{ebnm::ebnm_output_all()}}.}
 
-\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} when using a generic
-\code{ebnm} prior family.}
+\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
+\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
 }
 \value{
 \code{ebnm_bspline_nn()} returns an object of class \code{c("veb_reg", "ebnm", "list")}

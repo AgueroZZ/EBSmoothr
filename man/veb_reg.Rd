@@ -9,9 +9,7 @@ veb_reg(
   s = 1,
   Phi,
   prior_family = c("point_normal", "point_exponential", "normal_scale_mixture",
-    "scale_normal", "scale_exponential", "normal", "point_laplace", "generalized_binary",
-    "unimodal", "unimodal_symmetric", "unimodal_nonnegative", "unimodal_nonpositive",
-    "horseshoe", "npmle", "flat", "point_mass", "ash"),
+    "scale_normal", "ash", "scale_exponential", "normal"),
   mode = 0,
   scale = "estimate",
   g_init = NULL,
@@ -35,23 +33,19 @@ and are interpolated through \eqn{\Phi \theta}.}
 \item{Phi}{Numeric (or \code{Matrix}) design/basis matrix of dimension
 \eqn{T \times d}.}
 
-\item{prior_family}{Prior family for the regression coefficients
-\eqn{\theta_j}: either a character string naming a prior family—such as
-\code{"point_normal"}, \code{"point_exponential"}, \code{"normal_scale_mixture"} (or
-aliases \code{"scale_normal"}, \code{"ash"}), \code{"scale_exponential"}, \code{"normal"},
-\code{"point_laplace"}, \code{"generalized_binary"}, \code{"unimodal"},
-\code{"unimodal_symmetric"}, \code{"unimodal_nonnegative"},
-\code{"unimodal_nonpositive"}, \code{"horseshoe"}, \code{"npmle"}, \code{"flat"}, or
-\code{"point_mass"}—or a custom \code{ebnm}-style function
-\verb{function(x, s, g_init, fix_g, output)}.}
+\item{prior_family}{Exact variational-EM prior family for the regression
+coefficients \eqn{\theta_j}: one of \code{"point_normal"}, \code{"point_exponential"},
+\code{"normal_scale_mixture"} (aliases \code{"scale_normal"}, \code{"ash"}),
+\code{"scale_exponential"}, or \code{"normal"}.}
 
-\item{mode}{Prior mode (numeric scalar, default \code{0}, or \code{"estimate"} for
-\code{ebnm} families supporting an estimated mode).}
+\item{mode}{Finite numeric scalar giving the prior mode (default \code{0}; ignored
+when \code{fix_g = TRUE}, where \code{g_init} specifies the prior).}
 
-\item{scale}{Either \code{"estimate"} (default) or positive prior scale(s).}
+\item{scale}{Either \code{"estimate"} (default) or positive prior scale(s)
+(ignored when \code{fix_g = TRUE}).}
 
-\item{g_init}{Optional initial prior object (e.g. \code{"normalmix"} or
-\code{"gammamix"} from a previous fit). Required when \code{fix_g = TRUE}.}
+\item{g_init}{Optional initial prior object (\code{"normalmix"} or \code{"gammamix"}).
+Required when \code{fix_g = TRUE}.}
 
 \item{fix_g}{Logical; if \code{TRUE}, hold \code{g_init} fixed and run only the
 variational E-step.}
@@ -68,10 +62,10 @@ variational E-step.}
 
 \item{maxiter}{Maximum number of variational EM iterations (default \code{100L}).}
 
-\item{tol}{Relative ELBO convergence tolerance (default \code{1e-7}).}
+\item{tol}{Relative convergence tolerance (default \code{1e-7}).}
 
-\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} when using a generic
-\code{ebnm} prior family.}
+\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
+\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
 }
 \value{
 An object of class \code{c("veb_reg", "ebnm", "list")} containing (as
@@ -94,10 +88,11 @@ variational posterior samples of \eqn{\ell = \Phi \theta} (when
 \description{
 Fits the known-variance empirical Bayes multiple linear regression model
 \deqn{x_i = (\Phi \theta)_i + \varepsilon_i, \quad \varepsilon_i \sim N(0, s_i^2), \quad \theta_j \stackrel{\mathrm{iid}}{\sim} g \in \mathcal{G}}
-via mean-field variational EM \eqn{q(\theta) = \prod_{j=1}^d q_j(\theta_j)}
+via exact mean-field variational EM \eqn{q(\theta) = \prod_{j=1}^d q_j(\theta_j)}
 (Kim, Wang, Carbonetto & Stephens, 2024). Updating each coordinate
-\eqn{q_j(\theta_j)} reduces to a scalar empirical Bayes normal-means (EBNM)
-problem on partial residuals.
+\eqn{q_j(\theta_j)} reduces to a closed-form scalar empirical Bayes
+normal-means (EBNM) posterior on partial residuals, and updating \eqn{g}
+maximizes \eqn{\mathcal{F}_{\mathrm{VEB}}(q, g)} in closed form.
 
 The interface mirrors \code{\link[ebnm:ebnm]{ebnm::ebnm()}}: \code{veb_reg()} returns an object of class
 \code{c("veb_reg", "ebnm", "list")} whose \code{posterior} reports marginal moments of
