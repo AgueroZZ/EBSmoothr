@@ -222,3 +222,104 @@ test_that("generators work cleanly inside flashier (CRAN flashier 1.0.7 compatib
   pks <- apply(fl_uni$L_pm, 2L, count_strict_peaks)
   expect_true(all(pks == 1L))
 })
+
+test_that("posterior_sampler respects non-negativity and prior moments on unobserved columns", {
+  set.seed(107)
+  t_grid <- seq(0, 1, length.out = 100)
+  obs <- t_grid >= 0.30
+  truth <- 2.0 * exp(-60 * (t_grid - 0.65)^2)
+  x_gap <- ifelse(obs, truth + rnorm(100, 0, 0.2), NA_real_)
+  s_gap <- ifelse(obs, 0.2, Inf)
+
+  fit_nn <- ebnm_bspline_nn(x_gap, s_gap, t = t_grid, df = 24,
+                            output = ebnm::ebnm_output_all())
+  draws <- fit_nn$posterior_sampler(10000)
+  expect_gte(min(draws), 0)
+  z_err_all <- max(abs(colMeans(draws) - fit_nn$posterior$mean) /
+                     pmax(fit_nn$posterior$sd / sqrt(10000), 1e-3))
+  expect_lt(z_err_all, 6)
+
+  fit_gb <- veb_reg(x_gap, s_gap, Phi = bspline_basis(t_grid, df = 16),
+                    prior_family = "generalized_binary",
+                    output = ebnm::ebnm_output_all())
+  draws_gb <- fit_gb$posterior_sampler(4000)
+  expect_gte(min(draws_gb), 0)
+})
+
+test_that("Gram diagonal check and active column selection are scale-invariant", {
+  ## Extreme column norm disparity must not misclassify collinear columns as orthogonal
+  A <- rbind(c(1e7, 0, 0), c(0, 1, 1))
+  g_std <- ebnm::ebnm(0, 1, prior_family = "normal", scale = 1)$fitted_g
+  fit_disp <- veb_reg(c(0, 3), s = 1, Phi = A, prior_family = "normal",
+                      g_init = g_std, fix_g = TRUE)
+  expect_equal(fit_disp$posterior$mean, c(0, 2), tolerance = 1e-6)
+  ## Exact log marginal likelihood: N(0; 0, 1e14 + 1) + N(3; 0, 1 + 1 + 1 = 3)
+  ll_exact <- stats::dnorm(0, 0, sqrt(1e14 + 1), log = TRUE) +
+    stats::dnorm(3, 0, sqrt(3), log = TRUE)
+  expect_lte(as.numeric(fit_disp$log_likelihood), ll_exact + 1e-8)
+
+  ## Scale equivariance across Phi -> c * Phi for tiny (1e-8) and huge (1e8) c
+  set.seed(108)
+  t_grid <- seq(0, 1, length.out = 60)
+  B <- bspline_basis(t_grid, df = 12)
+  x <- 1.8 * exp(-50 * (t_grid - 0.5)^2) + rnorm(60, 0, 0.25)
+
+  for (fam in c("point_exponential", "point_normal")) {
+    ref <- veb_reg(x, 0.25, Phi = B, prior_family = fam)
+    fit_tiny <- veb_reg(x, 0.25, Phi = 1e-8 * B, prior_family = fam)
+    fit_huge <- veb_reg(x, 0.25, Phi = 1e8 * B, prior_family = fam)
+    expect_equal(fit_tiny$posterior$mean, ref$posterior$mean, tolerance = 1e-5)
+    expect_equal(fit_huge$posterior$mean, ref$posterior$mean, tolerance = 1e-5)
+    expect_equal(as.numeric(fit_tiny$log_likelihood), as.numeric(ref$log_likelihood), tolerance = 1e-5)
+    expect_equal(as.numeric(fit_huge$log_likelihood), as.numeric(ref$log_likelihood), tolerance = 1e-5)
+  }
+})
+
+test_that("generic backend stays inside prior family G and matches fix_g round-trip", {
+  A <- rbind(c(1, 0), c(1, 1))
+  expect_silent(fit_pm <- veb_reg(c(0, 0), s = 1, Phi = A, prior_family = "point_mass", mode = 2))
+  expect_equal(fit_pm$posterior$mean, c(2, 4))
+  expect_silent(fit_pm_fix <- veb_reg(c(0, 0), s = 1, Phi = A, prior_family = "point_mass",
+                                      g_init = fit_pm$fitted_g, fix_g = TRUE))
+  expect_equal(fit_pm_fix$posterior$mean, fit_pm$posterior$mean)
+  expect_equal(as.numeric(fit_pm_fix$log_likelihood), as.numeric(fit_pm$log_likelihood))
+
+  expect_silent(fit_fl <- veb_reg(c(1, 3), s = 1, Phi = A, prior_family = "flat"))
+  expect_true(all(is.finite(fit_fl$posterior$mean)))
+
+  set.seed(109)
+  B <- bspline_basis(seq(0, 1, length.out = 60), df = 10)
+  y <- 1.5 * exp(-40 * (seq(0, 1, length.out = 60) - 0.5)^2) + rnorm(60, 0, 0.3)
+  expect_silent(fit_np <- veb_reg(y, s = 0.3, Phi = B, prior_family = "npmle"))
+  expect_lte(as.numeric(fit_np$log_likelihood) -
+               nm_ll_observed(y, rep(0.3, 60), fit_np$posterior$mean, fit_np$posterior$second_moment), 1e-7)
+})
+
+test_that("posterior$lfsr and early-stopped posterior_sampler are internally consistent", {
+  ## 1-component Exp(1) prior on identity and B-spline designs has exact lfsr = 0
+  g_exp1 <- ebnm::gammamix(pi = 1, shape = 1, scale = 1)
+  fit_id <- veb_reg(c(0.5, 1.0), s = 1, Phi = diag(2), prior_family = "point_exponential",
+                    g_init = g_exp1, fix_g = TRUE, output = ebnm::ebnm_output_all())
+  expect_equal(fit_id$coef$lfsr, c(0, 0))
+  expect_equal(fit_id$posterior$lfsr, c(0, 0))
+
+  B_small <- bspline_basis(seq(0, 1, length.out = 20), df = 6)
+  fit_bs <- veb_reg(rep(0.5, 20), s = 1, Phi = B_small, prior_family = "point_exponential",
+                    g_init = g_exp1, fix_g = TRUE, output = ebnm::ebnm_output_all())
+  expect_equal(fit_bs$coef$lfsr, rep(0, 6))
+  expect_equal(fit_bs$posterior$lfsr, rep(0, 20))
+
+  ## Early stopping at maxiter = 1 with mismatched g_init keeps sampler aligned with posterior$mean
+  set.seed(110)
+  Phi2 <- matrix(c(1, 0.5, 0.5, 1), 2, 2)
+  g_init_small <- ebnm::gammamix(pi = c(0.5, 0.5), shape = c(1, 1), scale = c(0, 0.3))
+  fit_1it <- veb_reg(c(20, 10), s = 1, Phi = Phi2, prior_family = "point_exponential",
+                     g_init = g_init_small, maxiter = 1L, output = ebnm::ebnm_output_all())
+  draws_1it <- fit_1it$posterior_sampler(30000)
+  z_err <- max(abs(colMeans(draws_1it) - fit_1it$posterior$mean) /
+                 pmax(fit_1it$posterior$sd / sqrt(30000), 1e-3))
+  expect_lt(z_err, 5)
+  kl_1it <- as.numeric(fit_1it$log_likelihood) -
+    nm_ll_observed(c(20, 10), c(1, 1), fit_1it$posterior$mean, fit_1it$posterior$second_moment)
+  expect_lte(kl_1it, 1e-7)
+})

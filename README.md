@@ -17,7 +17,7 @@ pak::pak("AgueroZZ/EBSmoothr")
 To install a specific release tag:
 
 ```r
-pak::pak("AgueroZZ/EBSmoothr@v0.6.0")
+pak::pak("AgueroZZ/EBSmoothr@v0.6.1")
 ```
 
 ## Continuous smoothers

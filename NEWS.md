@@ -1,3 +1,26 @@
+# EBSmoothr 0.6.1
+
+## Bug fixes
+
+- `veb_reg()`: `posterior_sampler` now draws unobserved coordinates (`G_{jj} = 0`,
+  such as B-spline basis functions wholly inside a missing-data gap) directly
+  from the fitted prior `g` rather than a normal moment match, preserving
+  non-negativity and exact prior support.
+- `veb_reg()`: replaced the global-max diagonal Gram check (`1e-12 * max(diag(G))`)
+  and hardcoded active-column / scale floors (`1e-12`, `1e-6`) with pairwise
+  cosine orthogonality (`|G_{jk}| <= 1e-12 * sqrt(G_{jj} G_{kk})`) and
+  scale-equivariant `g_diag > 0` checks.
+- `veb_reg()`: removed the unconditional all-zero override in the generic `ebnm`
+  backend so fits always stay inside `prior_family` (e.g. `point_mass` with
+  non-zero `mode`, `flat`) and match `fix_g = TRUE` round-trips; added `"npmle"`
+  and automatic `mode`/`scale` signature handling for `"flat"`, `"point_mass"`,
+  and `"generalized_binary"`.
+- `veb_reg()`: computed exact curve-level `posterior$lfsr` on single-column rows
+  (including `Phi = I` and diagonal designs) and non-negative/one-sided basis
+  expansions, accepted 1-component `gammamix` priors, and aligned the final
+  variational E-step with `fitted_g` so `posterior_sampler` matches
+  `posterior$mean` even when stopped early (e.g. `maxiter = 1`).
+
 # EBSmoothr 0.6.0
 
 ## New features

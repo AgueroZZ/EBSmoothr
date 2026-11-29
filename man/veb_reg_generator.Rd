@@ -26,8 +26,9 @@ veb_reg_generator(
 aliases \code{"scale_normal"}, \code{"ash"}), \code{"scale_exponential"}, \code{"normal"},
 \code{"point_laplace"}, \code{"generalized_binary"}, \code{"unimodal"},
 \code{"unimodal_symmetric"}, \code{"unimodal_nonnegative"},
-\code{"unimodal_nonpositive"}, or \code{"horseshoe"}—or a custom \code{ebnm}-style
-function \verb{function(x, s, g_init, fix_g, output)}.}
+\code{"unimodal_nonpositive"}, \code{"horseshoe"}, \code{"npmle"}, \code{"flat"}, or
+\code{"point_mass"}—or a custom \code{ebnm}-style function
+\verb{function(x, s, g_init, fix_g, output)}.}
 
 \item{mode}{Prior mode (numeric scalar, default \code{0}, or \code{"estimate"} for
 \code{ebnm} families supporting an estimated mode).}

@@ -11,7 +11,7 @@ veb_reg(
   prior_family = c("point_normal", "point_exponential", "normal_scale_mixture",
     "scale_normal", "scale_exponential", "normal", "point_laplace", "generalized_binary",
     "unimodal", "unimodal_symmetric", "unimodal_nonnegative", "unimodal_nonpositive",
-    "horseshoe", "flat", "point_mass", "ash"),
+    "horseshoe", "npmle", "flat", "point_mass", "ash"),
   mode = 0,
   scale = "estimate",
   g_init = NULL,
@@ -41,8 +41,9 @@ and are interpolated through \eqn{\Phi \theta}.}
 aliases \code{"scale_normal"}, \code{"ash"}), \code{"scale_exponential"}, \code{"normal"},
 \code{"point_laplace"}, \code{"generalized_binary"}, \code{"unimodal"},
 \code{"unimodal_symmetric"}, \code{"unimodal_nonnegative"},
-\code{"unimodal_nonpositive"}, or \code{"horseshoe"}—or a custom \code{ebnm}-style
-function \verb{function(x, s, g_init, fix_g, output)}.}
+\code{"unimodal_nonpositive"}, \code{"horseshoe"}, \code{"npmle"}, \code{"flat"}, or
+\code{"point_mass"}—or a custom \code{ebnm}-style function
+\verb{function(x, s, g_init, fix_g, output)}.}
 
 \item{mode}{Prior mode (numeric scalar, default \code{0}, or \code{"estimate"} for
 \code{ebnm} families supporting an estimated mode).}
@@ -78,7 +79,7 @@ requested by \code{output}):
 \itemize{
 \item \code{data}: data frame with columns \code{x} and \code{s}.
 \item \code{posterior}: data frame of curve/predictor moments on
-\eqn{\ell = \Phi \theta} (\code{mean}, \code{sd}, \code{second_moment}).
+\eqn{\ell = \Phi \theta} (\code{mean}, \code{sd}, \code{second_moment}, \code{lfsr}).
 \item \code{coef}: data frame of coefficient moments on \eqn{\theta} (\code{mean},
 \code{sd}, \code{second_moment}, \code{lfsr}).
 \item \code{fitted_g}: estimated (or fixed) 1-D prior \eqn{\hat{g}}.

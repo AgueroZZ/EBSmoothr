@@ -191,8 +191,21 @@ ebnm_bspline_nn_generator <- function(t,
       stop("`g_init` must be of class \"bspline_unimodal_prior\" when `fix_g = TRUE`.", call. = FALSE)
     }
     if (isTRUE(g_init$is_null) || is.na(g_init$m0)) {
-      s_vec <- rep(as.numeric(s), length.out = T_n); x_vec <- as.numeric(x)
-      obs <- is.finite(s_vec) & (s_vec > 0)
+      x_vec <- as.numeric(x)
+      if (length(x_vec) != T_n) {
+        stop("`length(x)` (", length(x_vec), ") must equal `nrow(Phi)` (", T_n, ").", call. = FALSE)
+      }
+      if (!is.numeric(s) || !(length(s) %in% c(1L, T_n))) {
+        stop("`s` must be a positive scalar or have the same length as `x`.", call. = FALSE)
+      }
+      s_vec <- rep(as.numeric(s), length.out = T_n)
+      if (anyNA(s_vec) || any(s_vec <= 0) || !any(is.finite(s_vec))) {
+        stop("`s` must be positive with at least one finite entry.", call. = FALSE)
+      }
+      obs <- is.finite(s_vec)
+      if (any(!is.finite(x_vec[obs]))) {
+        stop("Observed entries `x[is.finite(s)]` must be finite.", call. = FALSE)
+      }
       ll0 <- -0.5 * sum(log(2 * pi * s_vec[obs]^2) + (x_vec[obs] / s_vec[obs])^2)
       return(make_null_return(x_vec, s_vec, ll0, g_inner = g_init$g_alpha))
     }
