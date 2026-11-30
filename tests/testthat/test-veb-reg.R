@@ -32,20 +32,37 @@ test_that("veb_reg reproduces 1-D ebnm solvers on orthogonal/diagonal designs", 
   for (fam in c("point_normal", "scale_normal", "ash", "normal")) {
     eb_fam <- if (fam %in% c("scale_normal", "ash")) "normal_scale_mixture" else fam
     fit <- veb_reg(x_pn, s, Phi = Phi_diag, prior_family = fam, output = ebnm::ebnm_output_all())
-    ## Scale mixtures use veb_reg's own default grid on every design (the same
-    ## grid as the iterative path), so compare with ebnm on that grid.
-    ref <- if (eb_fam == "normal_scale_mixture") {
-      ebnm::ebnm(x_pn / 2, s / 2, prior_family = eb_fam, scale = fit$fitted_g$sd,
-                 output = ebnm::ebnm_output_all())
-    } else {
-      ebnm::ebnm(x_pn / 2, s / 2, prior_family = eb_fam, output = ebnm::ebnm_output_all())
-    }
     expect_s3_class(fit, "veb_reg")
     expect_s3_class(fit, "ebnm")
-    expect_equal(fit$coef$mean, ref$posterior$mean, tolerance = 1e-8)
-    expect_equal(fit$coef$sd, ref$posterior$sd, tolerance = 1e-8)
-    expect_equal(fit$posterior$mean, 2 * ref$posterior$mean, tolerance = 1e-8)
-    expect_equal(fit$posterior$sd, 2 * ref$posterior$sd, tolerance = 1e-8)
+    ## ebnm sees x / 2 with sd s / 2, which adds n * log(2) to the log-likelihood.
+    ll_fit <- as.numeric(fit$log_likelihood) + n * log(2)
+    ## Under the fitted prior, the posterior and the likelihood are exactly ebnm's.
+    ref_g <- ebnm::ebnm(x_pn / 2, s / 2, prior_family = eb_fam, g_init = fit$fitted_g,
+                        fix_g = TRUE, output = ebnm::ebnm_output_all())
+    expect_equal(fit$coef$mean, ref_g$posterior$mean, tolerance = 1e-8)
+    expect_equal(fit$coef$sd, ref_g$posterior$sd, tolerance = 1e-8)
+    expect_equal(fit$posterior$mean, 2 * ref_g$posterior$mean, tolerance = 1e-8)
+    expect_equal(fit$posterior$sd, 2 * ref_g$posterior$sd, tolerance = 1e-8)
+    expect_equal(ll_fit, as.numeric(ref_g$log_likelihood), tolerance = 1e-10)
+    if (eb_fam == "normal_scale_mixture") {
+      ## Scale mixtures use veb_reg's own default grid on every design (the same
+      ## grid as the iterative path), so compare with ebnm on that grid. ebnm's
+      ## weight solver (mixsqp) stops within its default tolerance of the
+      ## optimum, at a point that depends on the last bits of the data (x / 2
+      ## here, the Gram-scaled data inside veb_reg) and on the BLAS: with the
+      ## reference BLAS, ebnm with default control stops 0.004 below the
+      ## optimum here. So compare with a tightly converged fit, up to that accuracy.
+      ref <- ebnm::ebnm(x_pn / 2, s / 2, prior_family = eb_fam, scale = fit$fitted_g$sd,
+                        control = list(convtol.sqp = 1e-10, eps = 1e-12, tol.svd = 0))
+      gap <- as.numeric(ref$log_likelihood) - ll_fit
+      expect_gte(gap, -1e-8)
+      expect_lt(gap, 0.01)
+    } else {
+      ref <- ebnm::ebnm(x_pn / 2, s / 2, prior_family = eb_fam, output = ebnm::ebnm_output_all())
+      expect_equal(fit$coef$mean, ref$posterior$mean, tolerance = 1e-8)
+      expect_equal(fit$coef$sd, ref$posterior$sd, tolerance = 1e-8)
+      expect_equal(ll_fit, as.numeric(ref$log_likelihood), tolerance = 1e-8)
+    }
   }
 
   ## Non-negative data for point_exponential and scale_exponential on identity Phi
