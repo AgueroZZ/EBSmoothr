@@ -1,3 +1,158 @@
+# EBSmoothr 0.6.3
+
+Bug-fix release. Cold-start fits of the default B-spline solvers
+(`ebnm_bspline_nn()`, `ebnm_bspline_unimodal_ms()` with `"point_exponential"`)
+are unchanged.
+
+## ebnm_scale_exponential()
+
+- A fixed prior with zero-weight components (e.g. the all-null prior
+  `pi = c(1, 0, ...)`) gave a `NaN` posterior and a `-Inf` log-likelihood:
+  zero-weight components set the row scaling of the likelihood. Posterior
+  weights and the log-likelihood now use the weighted components only.
+- One observation failed inside `mixsqp` ("Not a matrix."), and grid columns
+  whose likelihood underflowed to zero made `mixsqp` warn. Such columns are now
+  dropped before `mixsqp`, and a single observation uses the closed-form optimum.
+- Cold-start weights could be far from optimal: `mixsqp` can stop at a vertex of
+  the simplex while reporting convergence (pure noise was fitted with no null
+  weight, 11 log-likelihood units below the null prior; weak signals got
+  `pi0 = 0` and `lfsr = 0` instead of `pi0 = 1`). The KKT conditions are now
+  checked and `mixsqp` restarted until they hold, which also makes the fit
+  invariant to permuting `x` and equivariant to rescaling `(x, s)`.
+- `s = 0` (passed by flashier for fixed elements, e.g. by its sampler) is now
+  replaced by a small positive value with a warning, as in `ebnm`, instead of
+  stopping.
+- Without an explicit `mode`, a `g_init` now sets the mode (as in `ebnm`); an
+  explicit `mode` re-centres `g_init`, which used to be dropped silently when its
+  shift differed. With `fix_g = TRUE`, a conflicting `mode` or `scale` warns.
+- Warm-start grids are extended in steps of `mult` when they no longer reach
+  `max(x - mode)` or start more than one step above `min(s) / 10`; before, a
+  short grid was replaced and a coarse lower end was kept for good.
+- The log-likelihood's `df` is 0 when `fix_g = TRUE`, and the documented lfsr
+  now matches what is returned for `mode != 0`.
+
+## veb_reg() and veb_reg_generator()
+
+- Orthogonal designs (`fix_g = FALSE`): the prior mode is always `mode`. A
+  `g_init` centred elsewhere made `fitted_g` contradict the posterior (or made
+  `ebnm` stop for `"point_normal"`); it is now re-centred, as on non-orthogonal
+  designs. A fixed `scale` takes precedence over `g_init`, ash uses the same
+  grids on both paths (a fixed grid always gets its point mass at the mode, and
+  the default grid is veb_reg's own), ash warm starts no longer warn "mode and
+  scale parameters are ignored", and exponential families with `mode != 0` now
+  also use the exact one-dimensional solver.
+- With no observed design column, the prior keeps `mode` and a fixed `scale`
+  (`"normal"` returned a point mass instead of `N(mode, scale^2)`), and a
+  `g_init` is canonicalized and re-centred.
+- Warm starts from a prior on the boundary (all or almost no weight on the point
+  mass, as in veb_reg's own null or dense fits) made variational EM creep away
+  from the boundary so slowly that it stopped early, far below the optimum. Such
+  warm starts are now fitted twice, from `g_init` as given and with the mixture
+  weights restarted inside the simplex (a null warm start also resets the slab
+  scale), and the fit with the higher ELBO is returned, so a warm start never
+  ends below the fit from `g_init` itself (flashier's backfit stays monotone).
+- Default grids, initial scales and ridge starting values ignore columns whose
+  observed part is negligible next to the column itself (observed sum of
+  squares below `1e-6` of the total). A B-spline whose support barely reached the
+  observed points stretched the ash grid to sd `2.5e11` and, with the `1e-15`
+  floor on mixture weights, inflated the posterior sd (394 instead of 2.57).
+  Designs without missing rows are unaffected.
+- `"scale_exponential"` warm-start grids are extended like those of
+  `ebnm_scale_exponential()` instead of being reused unchecked, and a `g_init`
+  without exponential components no longer becomes a one-scale grid at 1.
+- lfsr: for exponential priors with a negative mode, nearly uninformative
+  coefficients no longer give 0 through cancellation (e.g. `exp(-1)` for an
+  `Exp(1) - 1` prior). The curve lfsr of rows with several non-zero entries
+  (mixed signs, or sign-unconstrained priors) used a normal approximation that
+  ignored point masses (0.5 instead of 0.993); it now combines the coefficients'
+  posterior mixture components, exactly for the normal families with up to 4096
+  combinations per row, and otherwise keeps point masses exact and
+  moment-matches the continuous parts. The documentation says which case applies.
+  Rows sharing a non-zero pattern are computed together; for ash posteriors on
+  B-spline rows the lfsr still costs more than the old approximation (about
+  0.1-0.3 s per call at 1000 rows).
+- The test for an orthogonal Gram matrix no longer overflows for very large
+  column norms (a correlated design could be treated as orthogonal).
+- `maxiter`, `tol`, `ridge`, `scale` and `output` are validated on every path;
+  a singular ridge initialization falls back to a slightly larger ridge;
+  `g_init` may be an `"ebnm"` fit object; priors are read from their positive
+  weight components (e.g. a fixed point-exponential prior with an extra
+  zero-weight component is accepted).
+- The log-likelihood carries `df` (so `AIC()` and `BIC()` work), and
+  `diagnostics$converged` reports whether variational EM stopped at `maxiter`.
+- The generators answered flashier's sign probe (`x = c(-10, 0, 10)`) with an
+  unshrunk flat fit, so flashier treated non-negative solvers as
+  sign-unconstrained; with flashier's default initialization a factor whose
+  start had the wrong sign was then dropped (0 factors). The probe now gets a
+  stand-in fit with the curves' sign, and any other input of the wrong length is
+  an error.
+
+## L-GP and Matern smoothers
+
+- `LGP_setup()`: when the locations straddle 0 and 0 is not a knot (e.g. the
+  default `num_knots = 30` on any symmetric axis), the local basis had
+  `num_knots` columns but the precision `P` and `logPdet` were built for
+  `num_knots - 1` intervals. Identity- and log-link fits failed ("NA/NaN gradient
+  evaluation"), and softplus fits (TMB) silently left one coefficient without a
+  prior penalty. `P` and `logPdet` now use the intervals behind the basis
+  columns; setups that do not straddle 0 are unchanged. `LGP_setup()` also
+  requires two distinct locations and `num_knots >= 2`.
+- Exact Matern solver (`link = "identity"`): the quadratic forms of the marginal
+  likelihood were differences of large terms, which cancel for very small `s`
+  or large offsets of `x` (the zero-mean prior failed with "The generalized
+  intercept precision is not positive" at `s = 1e-8`; the EB intercept fit lost
+  13.8 log-likelihood units at an offset of `1e6`). They are now computed in
+  residual form after centring `x`, so fits are exact and translation invariant
+  there; ordinary fits change only within the optimizer's tolerance.
+- Matern and L-GP setups with fewer than two distinct locations (three in two
+  dimensions) now stop with a clear message instead of failing inside
+  `fmesher` or the optimizer.
+- L-GP fits on the TMB path retry with the log precision bounded when the
+  unbounded optimizer fails ("NA/NaN gradient evaluation" at very weak priors);
+  successful fits are unchanged.
+- Documentation: `Matern()`'s `sigma` is the SPDE's stationary marginal SD; on
+  the unextended one-dimensional mesh the prior SD is larger near the ends of
+  the domain and for long ranges.
+
+## Kriging, binary Markov and smooth initialization
+
+- `krige_flash(method = "fem")` silently returned the prior mean (0) at
+  unobserved mesh nodes when the representation was not determined by the
+  posterior means (always for two-dimensional Matern meshes); it now stops with
+  its documented message.
+- `flash_ebnm_data()` supports fixed row- or column-wise standard errors
+  (`S` a vector, `var_type = NULL`) and returns `x = 0` (with `s = Inf`) for
+  rows or columns with no data, as flashier does; `krige_GP()` ignores `x` where
+  `s = Inf`.
+- `ebnm_binary_markov()`: `flip_prob = 0` gave `NaN` log-likelihoods and
+  posteriors when the emissions underflowed (e.g. `s = 0.03`), also inside the
+  default empirical Bayes search; it now uses the exact closed form over the two
+  constant sequences. The lower bound in `flip_prob_bounds` is enforced when both
+  parameters are estimated, an infeasible bound at fixed `pi1` is a clear error,
+  and the default posterior also has `sd` and `lfsr` columns.
+- `flash_greedy_init_smooth(basis = "constant")` with `sign_constraints` on the
+  non-smooth dimension only tried `l = 1`, so a negative loading with
+  non-negative scores gave a zero start and flashier added no factor; both signs
+  are now tried, as for the other bases.
+
+## B-spline solvers
+
+- `ebnm_bspline_unimodal_ms()` (and its generator) ignored a warm start
+  (`g_init` with `fix_g = FALSE`, e.g. in flashier's backfit); its step-increment
+  prior now starts every candidate split's fit. The fitted prior records the
+  number of basis functions `M`, and a fixed prior is checked against `M` and
+  `m0`. Output without posterior summaries no longer returns the sampler
+  function as `posterior`.
+- `ebnm_bspline_nn()`, `ebnm_bspline_unimodal_ms()` and their generators accept
+  only `"point_exponential"` and `"scale_exponential"`, with the prior mode fixed
+  at 0, so their curves are non-negative; `bspline_basis()` requires
+  `degree >= 1`.
+- Documentation: the multiscale dictionaries span only part of the unimodal cone
+  (curves can be exactly constant more than `max(offsets)` basis functions from
+  the split, and they are unimodal rather than strictly unimodal), and fits of
+  `x` and `rev(x)` need not mirror each other when the best split is at a
+  boundary.
+
 # EBSmoothr 0.6.2
 
 ## Changes and bug fixes

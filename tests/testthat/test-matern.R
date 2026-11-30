@@ -261,3 +261,35 @@ test_that("ebnm_Matern_generator integrates cleanly with flashier and flash_gree
   expect_true(all(vapply(fl$L_ghat, function(g) g$beta == 0, logical(1))))
   expect_true(all(fl$F_pm >= 0))
 })
+
+test_that("exact Matern quadratic forms do not cancel for tiny s or large offsets", {
+  set.seed(1)
+  n <- 20
+  t <- seq(0, 1, length.out = n)
+  x0 <- sin(2 * pi * t) + rnorm(n, sd = 0.1)
+  st <- Matern_setup(t)
+  A <- as.matrix(st$A)
+  exact_ll <- function(x, s, range, sigma, beta) {
+    ts <- .matern_tau_from_range_sigma(range, sigma, 2, 1)
+    Q <- as.matrix(.matern_fem_precision(st$spde_template, ts$kappa, ts$tau))
+    Dinv <- diag(1 / s^2)
+    Qp <- Q + t(A) %*% Dinv %*% A
+    m <- solve(Qp, t(A) %*% Dinv %*% (x - beta))
+    r <- x - beta - A %*% m
+    -0.5 * (n * log(2 * pi) + sum(log(s^2)) - as.numeric(determinant(Q)$modulus) +
+              as.numeric(determinant(Qp)$modulus) + sum(r^2 / s^2) + sum(m * (Q %*% m)))
+  }
+  f0 <- ebnm_Matern_generator(locations = t)
+  g <- Matern(theta = log(0.3), sigma = 1, beta = 0)
+  for (sv in c(1e-6, 1e-8)) {
+    fit <- f0(x0, rep(sv, n), g_init = g, fix_g = TRUE)
+    expect_equal(as.numeric(fit$log_likelihood), exact_ll(x0, rep(sv, n), 0.3, 1, 0), tolerance = 1e-8)
+  }
+  ## The EB intercept fit is invariant to adding a constant to x.
+  fi <- ebnm_Matern_generator(locations = t, intercept = TRUE)
+  a <- fi(x0, rep(0.1, n))
+  b <- fi(1e6 + x0, rep(0.1, n))
+  expect_equal(as.numeric(b$log_likelihood), as.numeric(a$log_likelihood), tolerance = 1e-6)
+  expect_equal(b$fitted_g$beta - 1e6, a$fitted_g$beta, tolerance = 1e-6)
+  expect_error(ebnm_Matern_generator(locations = 0.5)(2, 1), "two distinct")
+})

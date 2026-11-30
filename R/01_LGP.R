@@ -37,6 +37,20 @@ local_poly_helper <- function(knots, refined_x, p = 2, neg_sign_order = 0) {
   D
 }
 
+# Widths of the knot intervals behind the columns of local_poly_helper(), in
+# the same order. When the knots straddle 0 the basis is built separately on
+# each side of 0 (with 0 added as a knot on both sides), so its columns are the
+# intervals of the negative side (from 0 outward) followed by those of the
+# positive side; the precision weights and their log-determinant must use these
+# intervals, not diff(knots).
+local_interval_widths_helper <- function(knots) {
+  if (min(knots) >= 0) return(diff(knots))
+  knots_neg <- unique(sort(ifelse(knots < 0, -knots, 0)))
+  if (max(knots) <= 0) return(diff(knots_neg))
+  knots_pos <- unique(sort(ifelse(knots > 0, knots, 0)))
+  c(diff(knots_neg), diff(knots_pos))
+}
+
 get_local_poly <- function(knots, refined_x, p) {
   dif <- diff(knots)
   nn <- length(refined_x)
@@ -142,17 +156,28 @@ LGP_setup <- function(t,
   if (!length(t) || anyNA(t) || any(!is.finite(t))) {
     stop("`t` must be a non-empty vector of finite locations.")
   }
+  if (!(max(t) > min(t))) {
+    stop("`t` must contain at least two distinct locations.", call. = FALSE)
+  }
+  num_knots <- .check_single_numeric(num_knots, "num_knots")
+  if (!is.finite(num_knots) || num_knots < 2 || num_knots != floor(num_knots)) {
+    stop("`num_knots` must be an integer >= 2.", call. = FALSE)
+  }
 
   knots <- seq(min(t), max(t), length.out = num_knots)
   X <- global_poly_helper(x = t, p = p)
-  P <- compute_weights_precision_helper(knots)
   B <- local_poly_helper(knots = knots, refined_x = t, p = p)
+  widths <- local_interval_widths_helper(knots)
+  P <- diag(widths, nrow = length(widths))
+  if (ncol(B) != length(widths)) {
+    stop("Internal error: L-GP basis and precision dimensions differ.", call. = FALSE)
+  }
 
   tmbdat <- list(
     X = as(Matrix::Matrix(X, sparse = TRUE), "TsparseMatrix"),
     B = as(Matrix::Matrix(B, sparse = TRUE), "TsparseMatrix"),
     P = as(Matrix::Matrix(P, sparse = TRUE), "TsparseMatrix"),
-    logPdet = sum(log(diff(knots))),
+    logPdet = sum(log(widths)),
     betaprec = as.numeric(betaprec),
     link_id = if (identical(link, "identity")) 0L else if (identical(link, "log")) 1L else 2L,
     model_id = 0L
@@ -167,6 +192,11 @@ LGP_setup <- function(t,
 .validate_lgp_setup <- function(LGP_setup) {
   if (is.null(LGP_setup$X) || is.null(LGP_setup$B) || is.null(LGP_setup$P)) {
     stop("`LGP_setup` must contain X, B, and P.")
+  }
+  if (ncol(LGP_setup$B) != nrow(LGP_setup$P) || nrow(LGP_setup$P) != ncol(LGP_setup$P)) {
+    stop("`LGP_setup$B` has ", ncol(LGP_setup$B), " columns but `LGP_setup$P` is ",
+         nrow(LGP_setup$P), " x ", ncol(LGP_setup$P),
+         "; rebuild it with LGP_setup() (EBSmoothr >= 0.6.3).", call. = FALSE)
   }
   if (!is.null(LGP_setup$betaprec) && is.numeric(LGP_setup$betaprec) &&
       length(LGP_setup$betaprec) == 1L && is.finite(LGP_setup$betaprec) &&
@@ -863,7 +893,28 @@ LGP_setup <- function(t,
 }
 
 .lgp_inner_optimize <- function(obj, what = "Step A") {
-  opt <- stats::nlminb(start = obj$par, objective = obj$fn, gradient = obj$gr)
+  par0 <- obj$par
+  opt <- tryCatch(stats::nlminb(start = par0, objective = obj$fn, gradient = obj$gr),
+                  error = function(e) e)
+  if (inherits(opt, "error")) {
+    ## The Laplace objective can turn erratic or NaN at very weak priors, where
+    ## the inner problem is near-singular ("NA/NaN gradient evaluation"). Retry
+    ## from the start with the log precision bounded (as on the Matern TMB path)
+    ## and non-finite values treated as a barrier.
+    lower <- rep(-Inf, length(par0))
+    upper <- rep(Inf, length(par0))
+    th <- names(par0) == "theta"
+    lower[th] <- par0[th] - log(1e6)
+    upper[th] <- par0[th] + log(1e6)
+    safe_fn <- function(p) {
+      v <- tryCatch(obj$fn(p), error = function(e) NA_real_)
+      if (is.finite(v)) v else 1e100
+    }
+    opt <- stats::nlminb(start = par0, objective = safe_fn, lower = lower, upper = upper)
+    if (!is.finite(opt$objective) || opt$objective >= 1e100) {
+      stop(what, ": the L-GP Laplace objective could not be evaluated.", call. = FALSE)
+    }
+  }
   code <- as.integer(opt$convergence)
   if (!identical(code, 0L)) {
     warning(what, ": inner hyperparameter optimization did not converge ",

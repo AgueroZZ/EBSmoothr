@@ -34,7 +34,9 @@
 #'   order of `x` or on how often a value is repeated.
 #' * `"linear"`: intercept and slope, i.e. the best starting curve \eqn{a + b x}.
 #' * `"constant"`: \eqn{\ell = 1}. This is solved in closed form: \eqn{f_j} is the
-#'   mean of the observed residuals of column \eqn{j}. `nstarts`, `maxiter`, `tol` and
+#'   mean of the observed residuals of column \eqn{j}. With `sign_constraints` on
+#'   \eqn{f} only, both \eqn{\ell = 1} and \eqn{\ell = -1} are tried (as for the other
+#'   bases) and the one with the smaller RSS is kept. `nstarts`, `maxiter`, `tol` and
 #'   `seed` are not used.
 #' * `"wavelet"`: not a fixed basis. It first runs the alternating least squares below
 #'   with \eqn{\ell} unrestricted (flashier's default algorithm, with `nstarts`,
@@ -384,14 +386,23 @@ flash_greedy_init_smooth <- function(flash, x, smooth_dim = 1L,
 
 # basis = "constant": l = 1 (-1 if sign_l = -1) and f_j = l times the mean of the
 # observed residuals of column j, clipped to sign_f (exact, as in the f-step).
+# When l is free but f is sign-constrained, both signs of the constant curve lie
+# in the basis (as the other bases try both signs of each start), so both are
+# tried and the one with the smaller observed RSS is kept.
 .smooth_init_constant <- function(R, Z, sign_l = 0, sign_f = 0) {
   R[!Z] <- 0
   cnt <- colSums(Z)
-  l1 <- if (sign_l == -1) -1 else 1
-  f <- .smooth_init_clip(l1 * ifelse(cnt > 0, colSums(R) / pmax(cnt, 1), 0), sign_f)
-  l <- rep(l1, nrow(R))
-  list(l = l, f = f, rss = sum(Z * (R - tcrossprod(l, f))^2), tss = sum(R^2),
-       iter = 0L, status = if (all(f == 0)) "zero" else "exact", starts = NULL)
+  col_mean <- ifelse(cnt > 0, colSums(R) / pmax(cnt, 1), 0)
+  fit_sign <- function(l1) {
+    f <- .smooth_init_clip(l1 * col_mean, sign_f)
+    l <- rep(l1, nrow(R))
+    list(l = l, f = f, rss = sum(Z * (R - tcrossprod(l, f))^2))
+  }
+  l_signs <- if (sign_l == -1) -1 else if (sign_l == 1 || sign_f == 0) 1 else c(1, -1)
+  fits <- lapply(l_signs, fit_sign)
+  best <- fits[[which.min(vapply(fits, function(fi) fi$rss, numeric(1)))]]
+  list(l = best$l, f = best$f, rss = best$rss, tss = sum(R^2),
+       iter = 0L, status = if (all(best$f == 0)) "zero" else "exact", starts = NULL)
 }
 
 # basis = "wavelet": from the unrestricted rank-one ALS fit (l, f), alternate

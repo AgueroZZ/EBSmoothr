@@ -23,6 +23,13 @@ around split index \eqn{m_0 \in \{1, \dots, M\}}. Any non-negative combination
 \eqn{\theta = T_{m_0}^{\mathrm{ms}} \alpha} (\eqn{\alpha \ge 0}) satisfies
 \eqn{0 \le \theta_1 \le \dots \le \theta_{m_0}} and
 \eqn{\theta_{m_0+1} \ge \dots \ge \theta_M \ge 0}, so \eqn{B(t)\theta} is
-non-negative and strictly unimodal by the variation-diminishing property of
-B-splines.
+non-negative and unimodal (non-decreasing, then non-increasing) by the
+variation-diminishing property of B-splines.
+
+The dictionary spans only part of this cone: a step starts (or ends) only at
+the distances \code{offsets} from \eqn{m_0} and at the boundaries, so coefficients
+more than \code{max(offsets)} indices from \eqn{m_0} on either side share one step
+and are tied. Where \code{degree + 1} or more consecutive coefficients are tied,
+the curve \eqn{B(t)\theta} is exactly constant; use larger \code{offsets} (up to
+\code{0:(M - 1)}, the full cone) for long monotone stretches.
 }

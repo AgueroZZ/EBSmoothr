@@ -2,18 +2,45 @@
 ##
 ## 1. `bspline_basis()`: evenly spaced B-spline basis matrix B(t).
 ## 2. `unimodal_step_matrix()`: dyadic multiscale step matrix T_{m0}^{ms}
-##    spanning the unimodal B-spline cone around split knot m0.
+##    spanning part of the unimodal B-spline cone around split knot m0.
 ## 3. `ebnm_bspline_nn()` / `ebnm_bspline_nn_generator()`:
 ##    one-line call to `veb_reg(x, s, Phi = B, prior_family = "point_exponential")`.
 ## 4. `ebnm_bspline_unimodal_ms()` / `ebnm_bspline_unimodal_ms_generator()`:
 ##    evaluates `veb_reg(x, s, Phi = B %*% T_{m0}^{ms})` across m0 = 1..M under
 ##    uniform mode prior p(m0) = 1 / M.
 
+## The B-spline solvers fit non-negative curves: non-negative coefficient
+## priors with mode 0 only.
+.bspline_check_family <- function(prior_family, dots) {
+  if (!is.character(prior_family) || length(prior_family) != 1L ||
+      !(prior_family %in% c("point_exponential", "scale_exponential"))) {
+    stop("`prior_family` must be \"point_exponential\" or \"scale_exponential\" ",
+         "(non-negative coefficient priors).", call. = FALSE)
+  }
+  if ("mode" %in% names(dots) && !isTRUE(all.equal(dots$mode, 0))) {
+    stop("The B-spline solvers fix the coefficient prior mode at 0.", call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
+## ... and a supplied prior (step increments for the unimodal solver) must keep
+## that mode: a fixed g_init with another shift would give negative curves.
+.bspline_check_g_init <- function(g_init) {
+  if (inherits(g_init, "ebnm")) g_init <- g_init$fitted_g
+  g <- if (inherits(g_init, "bspline_unimodal_prior")) g_init$g_alpha else g_init
+  if (inherits(g, "gammamix") && !isTRUE(all.equal(.veb_normalize_expmix_g(g)$mode, 0))) {
+    stop("The B-spline solvers fix the coefficient prior mode at 0; `g_init` has another shift.",
+         call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
 #' Construct an evenly spaced B-spline basis matrix
 #'
 #' @param t Numeric vector of evaluation locations.
 #' @param df Degrees of freedom (number of B-spline basis columns \eqn{M \ge \mathrm{degree} + 1}).
-#' @param degree Spline polynomial degree (default `3L` for cubic \eqn{C^2} B-splines).
+#' @param degree Spline polynomial degree, a positive integer (default `3L` for
+#'   cubic \eqn{C^2} B-splines).
 #' @param support Length-2 numeric vector giving the domain boundaries
 #'   (defaults to `range(t)`).
 #'
@@ -27,7 +54,7 @@ bspline_basis <- function(t, df = 24L, degree = 3L, support = range(t)) {
   }
   degree <- as.integer(degree)
   df <- as.integer(df)
-  if (is.na(degree) || degree < 0L) stop("`degree` must be a non-negative integer.", call. = FALSE)
+  if (is.na(degree) || degree < 1L) stop("`degree` must be a positive integer.", call. = FALSE)
   if (is.na(df) || df < degree + 1L) {
     stop("`df` (", df, ") must be >= `degree + 1` (", degree + 1L, ").", call. = FALSE)
   }
@@ -58,8 +85,15 @@ bspline_basis <- function(t, df = 24L, degree = 3L, support = range(t)) {
 #' \eqn{\theta = T_{m_0}^{\mathrm{ms}} \alpha} (\eqn{\alpha \ge 0}) satisfies
 #' \eqn{0 \le \theta_1 \le \dots \le \theta_{m_0}} and
 #' \eqn{\theta_{m_0+1} \ge \dots \ge \theta_M \ge 0}, so \eqn{B(t)\theta} is
-#' non-negative and strictly unimodal by the variation-diminishing property of
-#' B-splines.
+#' non-negative and unimodal (non-decreasing, then non-increasing) by the
+#' variation-diminishing property of B-splines.
+#'
+#' The dictionary spans only part of this cone: a step starts (or ends) only at
+#' the distances `offsets` from \eqn{m_0} and at the boundaries, so coefficients
+#' more than `max(offsets)` indices from \eqn{m_0} on either side share one step
+#' and are tied. Where `degree + 1` or more consecutive coefficients are tied,
+#' the curve \eqn{B(t)\theta} is exactly constant; use larger `offsets` (up to
+#' `0:(M - 1)`, the full cone) for long monotone stretches.
 #'
 #' @param M Total number of B-spline basis functions (\eqn{M \ge 1}).
 #' @param m0 Integer mode split index in `1:M`.
@@ -101,8 +135,10 @@ unimodal_step_matrix <- function(M, m0, offsets = c(0L, 1L, 2L, 4L, 8L)) {
 #'
 #' @inheritParams veb_reg
 #' @inheritParams bspline_basis
-#' @param prior_family Non-negative coefficient prior passed to [veb_reg()],
-#'   default `"point_exponential"` (or `"scale_exponential"`).
+#' @param prior_family Non-negative coefficient prior passed to [veb_reg()]:
+#'   `"point_exponential"` (default) or `"scale_exponential"`.
+#' @param ... Further arguments passed to [veb_reg()] (e.g. `maxiter`, `tol`);
+#'   the prior mode is fixed at 0.
 #'
 #' @return `ebnm_bspline_nn()` returns an object of class `c("veb_reg", "ebnm", "list")`
 #'   from [veb_reg()]; `ebnm_bspline_nn_generator()` returns a `flashier`-compatible
@@ -127,6 +163,8 @@ ebnm_bspline_nn <- function(x,
                             fix_g = FALSE,
                             output = ebnm::ebnm_output_default(),
                             ...) {
+  .bspline_check_family(prior_family, list(...))
+  .bspline_check_g_init(g_init)
   B <- bspline_basis(t = t, df = df, degree = degree, support = support)
   veb_reg(x = x, s = s, Phi = B, prior_family = prior_family,
           g_init = g_init, fix_g = fix_g, output = output, ...)
@@ -140,8 +178,13 @@ ebnm_bspline_nn_generator <- function(t,
                                       support = range(t),
                                       prior_family = "point_exponential",
                                       ...) {
+  .bspline_check_family(prior_family, list(...))
   B <- bspline_basis(t = t, df = df, degree = degree, support = support)
-  veb_reg_generator(Phi = B, prior_family = prior_family, ...)
+  gen <- veb_reg_generator(Phi = B, prior_family = prior_family, ...)
+  function(x, s = 1, g_init = NULL, fix_g = FALSE, output = ebnm::ebnm_output_default()) {
+    .bspline_check_g_init(g_init)
+    gen(x, s = s, g_init = g_init, fix_g = fix_g, output = output)
+  }
 }
 
 .fit_bspline_unimodal_from_bases <- function(x, s, Phi_list, prior_family,
@@ -156,6 +199,7 @@ ebnm_bspline_nn_generator <- function(t,
   if (fix_g && is.null(g_init)) {
     stop("`fix_g = TRUE` requires `g_init`.", call. = FALSE)
   }
+  .bspline_check_g_init(g_init)
 
   make_null_return <- function(x_v, s_v, ll0, mode_elbos = rep(NA_real_, M), g_inner = NULL) {
     ret <- list()
@@ -171,7 +215,7 @@ ebnm_bspline_nn_generator <- function(t,
     }
     if ("fitted_g" %in% output) {
       ret$fitted_g <- structure(
-        list(is_null = TRUE, m0 = NA_integer_, g_alpha = g_inner),
+        list(is_null = TRUE, m0 = NA_integer_, M = M, g_alpha = g_inner),
         class = "bspline_unimodal_prior"
       )
     }
@@ -190,7 +234,7 @@ ebnm_bspline_nn_generator <- function(t,
     if (!inherits(g_init, "bspline_unimodal_prior")) {
       stop("`g_init` must be of class \"bspline_unimodal_prior\" when `fix_g = TRUE`.", call. = FALSE)
     }
-    if (isTRUE(g_init$is_null) || is.na(g_init$m0)) {
+    if (isTRUE(g_init$is_null) || isTRUE(is.na(g_init$m0))) {
       x_vec <- as.numeric(x)
       if (length(x_vec) != T_n) {
         stop("`length(x)` (", length(x_vec), ") must equal `nrow(Phi)` (", T_n, ").", call. = FALSE)
@@ -209,7 +253,15 @@ ebnm_bspline_nn_generator <- function(t,
       ll0 <- -0.5 * sum(log(2 * pi * s_vec[obs]^2) + (x_vec[obs] / s_vec[obs])^2)
       return(make_null_return(x_vec, s_vec, ll0, g_inner = g_init$g_alpha))
     }
-    fit <- veb_reg(x = x, s = s, Phi = Phi_list[[g_init$m0]],
+    if (!is.null(g_init$M) && !identical(as.integer(g_init$M), as.integer(M))) {
+      stop("`g_init` was fitted with ", g_init$M, " B-spline basis functions, not ", M,
+           " (use the same `df` and `degree`).", call. = FALSE)
+    }
+    m0 <- g_init$m0
+    if (!is.numeric(m0) || length(m0) != 1L || m0 != round(m0) || m0 < 1 || m0 > M) {
+      stop("`g_init$m0` must be an integer in 1:", M, ".", call. = FALSE)
+    }
+    fit <- veb_reg(x = x, s = s, Phi = Phi_list[[m0]],
                    prior_family = prior_family, g_init = g_init$g_alpha,
                    fix_g = TRUE, output = output, ...)
     if ("fitted_g" %in% output) fit$fitted_g <- g_init
@@ -224,11 +276,26 @@ ebnm_bspline_nn_generator <- function(t,
     return(fit)
   }
 
+  ## Warm start (fix_g = FALSE): the step-increment prior `g_alpha` of a
+  ## previous fit (e.g. flashier's backfit passes the previous fitted_g), or an
+  ## increment prior given directly; it starts every candidate mode's fit.
+  g_alpha_init <- NULL
+  if (!is.null(g_init)) {
+    if (inherits(g_init, "bspline_unimodal_prior")) {
+      g_alpha_init <- g_init$g_alpha
+    } else if (inherits(g_init, "gammamix")) {
+      g_alpha_init <- g_init
+    } else {
+      stop("`g_init` must be NULL, a \"bspline_unimodal_prior\", or a step-increment ",
+           "prior of class \"gammamix\".", call. = FALSE)
+    }
+  }
+
   ## Scan all M candidate modes using the shared `veb_reg()` engine
   req_scan <- unique(c(output, "fitted_g", "log_likelihood"))
   fits <- lapply(seq_len(M), function(m0) {
     veb_reg(x = x, s = s, Phi = Phi_list[[m0]], prior_family = prior_family,
-            output = req_scan, ...)
+            g_init = g_alpha_init, output = req_scan, ...)
   })
   mode_elbos <- vapply(fits, function(f) as.numeric(f$log_likelihood), numeric(1)) + log_p_m0
   best_m0 <- which.max(mode_elbos)
@@ -241,7 +308,7 @@ ebnm_bspline_nn_generator <- function(t,
 
   best <- fits[[best_m0]]
   g_uni <- structure(
-    list(is_null = FALSE, m0 = best_m0, g_alpha = best$fitted_g,
+    list(is_null = FALSE, m0 = best_m0, M = M, g_alpha = best$fitted_g,
          pi0 = if (!is.null(best$fitted_g$pi)) best$fitted_g$pi[1L] else NA_real_,
          scale = if (!is.null(best$fitted_g$scale) && length(best$fitted_g$scale) >= 2L) best$fitted_g$scale[2L] else NA_real_),
     class = "bspline_unimodal_prior"
@@ -249,7 +316,7 @@ ebnm_bspline_nn_generator <- function(t,
 
   ret <- list()
   if ("data" %in% output) ret$data <- best$data
-  if (!is.null(best$posterior)) ret$posterior <- best$posterior
+  if (!is.null(best[["posterior"]])) ret$posterior <- best[["posterior"]]
   ret$coef <- best$coef
   if ("fitted_g" %in% output) ret$fitted_g <- g_uni
   if ("log_likelihood" %in% output) {
@@ -271,7 +338,7 @@ ebnm_bspline_nn_generator <- function(t,
 #' Multiscale unimodal non-negative B-spline structured-EBNM solver (`bspline_unimodal_ms`)
 #'
 #' @description
-#' Fits a smooth, non-negative, **strictly unimodal** curve
+#' Fits a smooth, non-negative, **unimodal** curve
 #' \eqn{\ell(t) = (B T_{m_0}^{\mathrm{ms}} \alpha)(t)} (\eqn{\alpha_j \ge 0})
 #' by evaluating [veb_reg()] across candidate mode splits \eqn{m_0 = 1, \dots, M}
 #' under a uniform discrete mode prior \eqn{p(m_0) = 1 / M}, and comparing the
@@ -280,12 +347,28 @@ ebnm_bspline_nn_generator <- function(t,
 #' `ebnm_bspline_unimodal_ms_generator()` precomputes the \eqn{M} multiscale
 #' dictionaries and returns a `flashier`-compatible `ebnm_fn` closure.
 #'
+#' The dictionaries span only part of the unimodal cone (see
+#' [unimodal_step_matrix()]): far from the mode split the fitted curve can be
+#' exactly constant. The split \eqn{m_0 = M} gives non-decreasing curves, while
+#' non-increasing curves are represented by \eqn{m_0 = 1}, whose dictionary is
+#' not the mirror image; fits of `x` and `rev(x)` therefore need not be mirror
+#' images when the best split is at a boundary.
+#'
 #' @inheritParams ebnm_bspline_nn
 #' @inheritParams unimodal_step_matrix
+#' @param g_init Optional prior: a `"bspline_unimodal_prior"` (the `fitted_g`
+#'   of a previous fit), or with `fix_g = FALSE` also a step-increment prior
+#'   (`"gammamix"`, with shift 0). With `fix_g = FALSE` its step-increment
+#'   prior `g_alpha` is the starting prior of every candidate mode's
+#'   [veb_reg()] fit (a warm start, e.g. inside `flashier`'s backfit); with
+#'   `fix_g = TRUE` the prior, including its mode split `m0`, is held fixed.
 #'
 #' @return `ebnm_bspline_unimodal_ms()` returns an `"ebnm"` object whose
-#'   `fitted_g` has class `"bspline_unimodal_prior"` (recording `m0` and the
-#'   fitted step-increment prior `g_alpha`);
+#'   `fitted_g` has class `"bspline_unimodal_prior"` (recording `m0`, the
+#'   number of basis functions `M`, and the fitted step-increment prior
+#'   `g_alpha`), and whose `coef` holds the posterior moments of the step
+#'   increments \eqn{\alpha} of the selected split (absent when the fit is the
+#'   zero curve);
 #'   `ebnm_bspline_unimodal_ms_generator()` returns a `flashier`-compatible
 #'   closure.
 #'
@@ -310,6 +393,7 @@ ebnm_bspline_unimodal_ms <- function(x,
                                      fix_g = FALSE,
                                      output = ebnm::ebnm_output_default(),
                                      ...) {
+  .bspline_check_family(prior_family, list(...))
   B <- bspline_basis(t = t, df = df, degree = degree, support = support)
   M <- ncol(B)
   Phi_list <- lapply(seq_len(M), function(m0) B %*% unimodal_step_matrix(M, m0, offsets))
@@ -328,6 +412,7 @@ ebnm_bspline_unimodal_ms_generator <- function(t,
                                                offsets = c(0L, 1L, 2L, 4L, 8L),
                                                prior_family = "point_exponential",
                                                ...) {
+  .bspline_check_family(prior_family, list(...))
   B <- bspline_basis(t = t, df = df, degree = degree, support = support)
   T_n <- nrow(B); M <- ncol(B)
   Phi_list <- lapply(seq_len(M), function(m0) B %*% unimodal_step_matrix(M, m0, offsets))
@@ -336,9 +421,9 @@ ebnm_bspline_unimodal_ms_generator <- function(t,
 
   function(x, s = 1, g_init = NULL, fix_g = FALSE, output = ebnm::ebnm_output_default()) {
     if (length(x) != T_n) {
-      if (length(x) == 3L && length(s) %in% c(1L, 3L)) {
-        return(ebnm::ebnm_flat(x, s = s, output = if (is.null(output)) ebnm::ebnm_output_default() else output))
-      }
+      ## flashier's sign probe: the curves are non-negative.
+      probe <- .veb_sign_probe(x, s, output, nonneg = TRUE)
+      if (!is.null(probe)) return(probe)
       stop("`length(x)` (", length(x), ") must equal `length(t)` (", T_n, ").", call. = FALSE)
     }
     do.call(.fit_bspline_unimodal_from_bases, c(list(

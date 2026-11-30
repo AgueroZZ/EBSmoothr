@@ -104,8 +104,10 @@ test_that("symmetric binary Markov model reduces to iid at flip probability one 
   ))
   expected_posterior <- data.frame(
     mean = expected_prob_one,
+    sd = sqrt(expected_prob_one * (1 - expected_prob_one)),
     var = expected_prob_one * (1 - expected_prob_one),
     second_moment = expected_prob_one,
+    lfsr = 1 - expected_prob_one,
     prob_zero = 1 - expected_prob_one,
     prob_one = expected_prob_one
   )
@@ -345,4 +347,31 @@ test_that("ebnm_binary_markov works as a flashier ebnm_fn", {
   expect_s3_class(fl$L_ghat[[1]], "BinaryMarkov")
   expect_gt(max(abs(stats::cor(fl$L_pm[, 1], l))), 0.95)
   expect_true(all(fl$L_pm >= 0 & fl$L_pm <= 1))
+})
+
+test_that("flip_prob = 0 is exact (no emission underflow) and bounds on flip_prob are enforced", {
+  x <- c(-0.3, 1.3, 1.2)
+  fit <- ebnm_binary_markov(x, 0.03, flip_prob = 0, pi1 = 0.5)
+  S <- as.matrix(expand.grid(0:1, 0:1, 0:1))
+  P <- .binary_markov_transition(0, 0.5)
+  lp <- log(0.5) + log(P[cbind(S[, 1] + 1, S[, 2] + 1)]) + log(P[cbind(S[, 2] + 1, S[, 3] + 1)]) +
+    rowSums(sapply(1:3, function(i) dnorm(x[i], S[, i], 0.03, log = TRUE)))
+  ll <- max(lp) + log(sum(exp(lp - max(lp))))
+  expect_equal(as.numeric(fit$log_likelihood), ll, tolerance = 1e-10)
+  expect_equal(fit$posterior$mean, unname(colSums(exp(lp - ll) * S)), tolerance = 1e-10)
+  set.seed(1)
+  expect_true(all(fit$posterior_sampler(5) %in% c(0, 1)))
+  sym <- ebnm_binary_markov(x, 0.03, pi1 = 0.5)
+  expect_true(all(is.finite(sym$profile_optimization$candidate_log_likelihood)))
+  expect_true(is.finite(ebnm_binary_markov(x, 0.03)$profile_optimization$symmetric_log_likelihood))
+  ## The default posterior carries sd and lfsr like ebnm's.
+  expect_true(all(c("sd", "lfsr") %in% names(fit$posterior)))
+  ## flip_prob_bounds: the lower bound holds with both parameters free, and an
+  ## infeasible bound at fixed pi1 is an informative error.
+  set.seed(3)
+  xr <- c(rbinom(200, 1, 0.07)) + rnorm(200, 0, 0.3)
+  fb <- ebnm_binary_markov(xr, 0.3, flip_prob_bounds = c(0.3, 0.5))
+  expect_gte(fb$fitted_g$flip_prob, 0.3 - 1e-10)
+  expect_error(ebnm_binary_markov(xr, 0.3, pi1 = 0.01, flip_prob_bounds = c(0.05, 0.5)),
+               "flip_prob_bounds")
 })

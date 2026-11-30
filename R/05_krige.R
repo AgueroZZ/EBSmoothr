@@ -256,6 +256,13 @@
   Q0 <- .krige_prior_precision(g, info)
   q <- ncol(Ao)
   pX <- ncol(Xo)
+  ## Entries with s = Inf carry no information whatever their x (flashier
+  ## passes x = 0 there); other entries must be finite.
+  if (anyNA(s) || any(s <= 0)) stop("`s` must be positive (Inf for unobserved entries).", call. = FALSE)
+  if (any(!is.finite(x[is.finite(s)]))) {
+    stop("`x` must be finite where `s` is finite.", call. = FALSE)
+  }
+  x[!is.finite(s)] <- 0
   w <- 1 / s^2
   beta_fixed <- if (is.null(g$beta)) rep(0, pX) else as.numeric(g$beta)
   if (length(beta_fixed) != pX) stop("`g$beta` must have length ", pX, ".", call. = FALSE)
@@ -492,8 +499,14 @@ krige_flash <- function(fl, setup, new_locations, n = 1, method = c("analytical"
       Koo <- .krige_cov(info$loc, info$loc, g, info)
       curve <- as.numeric(des$X %*% beta + Kno %*% (.krige_pinv_psd(Koo) %*% resid))
     } else {
-      u <- qr.solve(info$A_obs, resid)
-      if (max(abs(info$A_obs %*% u - resid)) > 1e-8 * max(1, max(abs(m)))) {
+      ## The representation must be determined by the posterior means: a
+      ## rank-deficient A_obs (e.g. every 2-d mesh, with more nodes than
+      ## locations) is consistent but underdetermined, and a least-squares
+      ## solve would silently set the free coefficients to the prior mean.
+      qr_A <- qr(as.matrix(info$A_obs))
+      u <- if (qr_A$rank == ncol(info$A_obs)) qr.coef(qr_A, resid) else NULL
+      if (is.null(u) || anyNA(u) ||
+          max(abs(info$A_obs %*% u - resid)) > 1e-8 * max(1, max(abs(m)))) {
         stop(sprintf(paste0("Factor %d: the finite representation is not determined by the ",
                             "posterior means at the observed locations; use method = ",
                             "\"analytical\", or krige_GP() with flash_ebnm_data()."), k), call. = FALSE)
@@ -539,13 +552,16 @@ flash_ebnm_data <- function(fl, k, n = 1) {
   if (k < 1 || k > ncol(EF[[1]])) stop("`k` is out of range.", call. = FALSE)
   n1 <- nrow(Y); n2 <- ncol(Y)
   tau <- ff$tau
+  ## Row- or column-wise precisions are either estimated (est.tau.dim) or
+  ## given as a vector S with var_type = NULL (given.tau.dim).
+  tau_dim <- if (length(ff$est.tau.dim)) ff$est.tau.dim else ff$given.tau.dim
   Tm <- if (length(tau) == 1L) {
     matrix(tau, n1, n2)
   } else if (is.matrix(tau)) {
     tau
-  } else if (length(tau) == n1 && identical(as.integer(ff$est.tau.dim), 1L)) {
+  } else if (length(tau) == n1 && identical(as.integer(tau_dim), 1L)) {
     matrix(tau, n1, n2)
-  } else if (length(tau) == n2 && identical(as.integer(ff$est.tau.dim), 2L)) {
+  } else if (length(tau) == n2 && identical(as.integer(tau_dim), 2L)) {
     matrix(tau, n1, n2, byrow = TRUE)
   } else {
     stop("Unsupported residual precision structure in the flash object.", call. = FALSE)
@@ -566,5 +582,7 @@ flash_ebnm_data <- function(fl, k, n = 1) {
     x <- as.numeric(crossprod(W * R, EF[[1]][, k])) / prec
     g <- fl$F_ghat[[k]]
   }
+  ## No observed entries: flashier passes x = 0 with s = Inf.
+  x[prec == 0] <- 0
   list(x = x, s = 1 / sqrt(prec), g = g)
 }

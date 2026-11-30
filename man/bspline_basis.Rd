@@ -11,7 +11,8 @@ bspline_basis(t, df = 24L, degree = 3L, support = range(t))
 
 \item{df}{Degrees of freedom (number of B-spline basis columns \eqn{M \ge \mathrm{degree} + 1}).}
 
-\item{degree}{Spline polynomial degree (default \code{3L} for cubic \eqn{C^2} B-splines).}
+\item{degree}{Spline polynomial degree, a positive integer (default \code{3L} for
+cubic \eqn{C^2} B-splines).}
 
 \item{support}{Length-2 numeric vector giving the domain boundaries
 (defaults to \code{range(t)}).}

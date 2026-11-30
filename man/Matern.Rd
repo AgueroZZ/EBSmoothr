@@ -24,6 +24,16 @@ Creates an object representing a stationary Matern prior,
 parameterized by \code{theta = log(range)} and the latent-field marginal
 standard deviation \code{sigma}.
 }
+\details{
+\code{sigma} is the marginal standard deviation of the stationary
+SPDE solution. The one-dimensional mesh is not extended beyond the data, so
+the SPDE has Neumann boundaries at the outermost locations, and the prior
+standard deviation there is larger than \code{sigma} (about 1.4 \code{sigma}
+for a range much shorter than the domain). When the range is comparable to or
+longer than the domain the prior standard deviation exceeds \code{sigma}
+everywhere (about 4.8 \code{sigma} at a range of 20 times the domain on the
+unit interval).
+}
 \examples{
 g <- Matern(theta = log(0.25), sigma = 1.2)
 g

@@ -406,7 +406,10 @@ test_that("basis = \"constant\" respects sign constraints", {
   out <- .smooth_init_matrix(d$R, d$t, basis = "constant", sign_constraints = c(0, 1))
   cm <- colMeans(d$R, na.rm = TRUE)
   expect_true(all(out$column_values >= 0))
-  expect_equal(tcrossprod(out$row_values, out$column_values)[1, ], pmax(cm, 0), tolerance = 1e-12)
+  ## l is free, so both constant curves l = +1 and l = -1 are tried; the
+  ## loading here is mostly negative, so l = -1 with f = max(-colmean, 0) wins.
+  expect_true(all(out$row_values < 0))
+  expect_equal(tcrossprod(out$row_values, out$column_values)[1, ], -pmax(-cm, 0), tolerance = 1e-12)
   out <- .smooth_init_matrix(d$R, d$t, basis = "constant", sign_constraints = c(-1, 0))
   expect_true(all(out$row_values < 0))
   expect_equal(tcrossprod(out$row_values, out$column_values)[1, ], cm, tolerance = 1e-12)
@@ -559,4 +562,21 @@ test_that("flash_greedy() with the wavelet initialization recovers a 0/1 loading
                                ebnm_fn = list(ebnm_binary_markov, ebnm::ebnm_normal))
   expect_equal(fl$n_factors, 1)
   expect_gt(cor(fl$L_pm[, 1], l), 0.95)
+})
+
+test_that("the constant basis tries both signs when only the other dimension is constrained", {
+  skip_if_not_installed("flashier")
+  set.seed(31)
+  tt <- seq(0, 1, length.out = 30)
+  Y <- outer(-(1 + tt), rexp(50) + 0.5) + matrix(rnorm(30 * 50, 0, 0.3), 30, 50)
+  fi <- flashier::flash_init(Y, var_type = 0)
+  iv <- flash_greedy_init_smooth(fi, x = tt, basis = "constant", sign_constraints = c(0, 1))
+  expect_true(any(iv[[2]] != 0))
+  expect_true(all(iv[[1]] < 0))
+  expect_true(all(iv[[2]] >= 0))
+  fl <- flashier::flash_greedy(fi, Kmax = 1, verbose = 0,
+                               ebnm_fn = list(ebnm::ebnm_normal, ebnm::ebnm_point_exponential),
+                               init_fn = function(f) flash_greedy_init_smooth(
+                                 f, x = tt, basis = "constant", sign_constraints = c(0, 1)))
+  expect_equal(fl$n_factors, 1L)
 })

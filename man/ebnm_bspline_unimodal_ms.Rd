@@ -42,7 +42,8 @@ and are interpolated through \eqn{\Phi \theta}.}
 
 \item{df}{Degrees of freedom (number of B-spline basis columns \eqn{M \ge \mathrm{degree} + 1}).}
 
-\item{degree}{Spline polynomial degree (default \code{3L} for cubic \eqn{C^2} B-splines).}
+\item{degree}{Spline polynomial degree, a positive integer (default \code{3L} for
+cubic \eqn{C^2} B-splines).}
 
 \item{support}{Length-2 numeric vector giving the domain boundaries
 (defaults to \code{range(t)}).}
@@ -50,11 +51,15 @@ and are interpolated through \eqn{\Phi \theta}.}
 \item{offsets}{Non-negative integer offsets around \code{m0} (default
 \code{c(0L, 1L, 2L, 4L, 8L)}; boundary endpoints \code{1} and \code{M} are always included).}
 
-\item{prior_family}{Non-negative coefficient prior passed to \code{\link[=veb_reg]{veb_reg()}},
-default \code{"point_exponential"} (or \code{"scale_exponential"}).}
+\item{prior_family}{Non-negative coefficient prior passed to \code{\link[=veb_reg]{veb_reg()}}:
+\code{"point_exponential"} (default) or \code{"scale_exponential"}.}
 
-\item{g_init}{Optional initial prior object (\code{"normalmix"} or \code{"gammamix"}).
-Required when \code{fix_g = TRUE}.}
+\item{g_init}{Optional prior: a \code{"bspline_unimodal_prior"} (the \code{fitted_g}
+of a previous fit), or with \code{fix_g = FALSE} also a step-increment prior
+(\code{"gammamix"}, with shift 0). With \code{fix_g = FALSE} its step-increment
+prior \code{g_alpha} is the starting prior of every candidate mode's
+\code{\link[=veb_reg]{veb_reg()}} fit (a warm start, e.g. inside \code{flashier}'s backfit); with
+\code{fix_g = TRUE} the prior, including its mode split \code{m0}, is held fixed.}
 
 \item{fix_g}{Logical; if \code{TRUE}, hold \code{g_init} fixed and run only the
 variational E-step.}
@@ -62,18 +67,21 @@ variational E-step.}
 \item{output}{Character vector of requested outputs, following
 \code{\link[ebnm:ebnm]{ebnm::ebnm_output_default()}} and \code{\link[ebnm:ebnm]{ebnm::ebnm_output_all()}}.}
 
-\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
-\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
+\item{...}{Further arguments passed to \code{\link[=veb_reg]{veb_reg()}} (e.g. \code{maxiter}, \code{tol});
+the prior mode is fixed at 0.}
 }
 \value{
 \code{ebnm_bspline_unimodal_ms()} returns an \code{"ebnm"} object whose
-\code{fitted_g} has class \code{"bspline_unimodal_prior"} (recording \code{m0} and the
-fitted step-increment prior \code{g_alpha});
+\code{fitted_g} has class \code{"bspline_unimodal_prior"} (recording \code{m0}, the
+number of basis functions \code{M}, and the fitted step-increment prior
+\code{g_alpha}), and whose \code{coef} holds the posterior moments of the step
+increments \eqn{\alpha} of the selected split (absent when the fit is the
+zero curve);
 \code{ebnm_bspline_unimodal_ms_generator()} returns a \code{flashier}-compatible
 closure.
 }
 \description{
-Fits a smooth, non-negative, \strong{strictly unimodal} curve
+Fits a smooth, non-negative, \strong{unimodal} curve
 \eqn{\ell(t) = (B T_{m_0}^{\mathrm{ms}} \alpha)(t)} (\eqn{\alpha_j \ge 0})
 by evaluating \code{\link[=veb_reg]{veb_reg()}} across candidate mode splits \eqn{m_0 = 1, \dots, M}
 under a uniform discrete mode prior \eqn{p(m_0) = 1 / M}, and comparing the
@@ -81,6 +89,13 @@ best mode bound \eqn{\max_{m_0}[\mathcal{F}_{\mathrm{VEB}}(\Phi_{m_0}^{\mathrm{m
 against the exact zero curve \eqn{\ell \equiv 0}.
 \code{ebnm_bspline_unimodal_ms_generator()} precomputes the \eqn{M} multiscale
 dictionaries and returns a \code{flashier}-compatible \code{ebnm_fn} closure.
+
+The dictionaries span only part of the unimodal cone (see
+\code{\link[=unimodal_step_matrix]{unimodal_step_matrix()}}): far from the mode split the fitted curve can be
+exactly constant. The split \eqn{m_0 = M} gives non-decreasing curves, while
+non-increasing curves are represented by \eqn{m_0 = 1}, whose dictionary is
+not the mirror image; fits of \code{x} and \code{rev(x)} therefore need not be mirror
+images when the best split is at a boundary.
 }
 \examples{
 set.seed(1)

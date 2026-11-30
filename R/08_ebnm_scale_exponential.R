@@ -137,13 +137,132 @@
 }
 
 .expmix_check_g <- function(g) {
-  ok <- inherits(g, "gammamix") && all(g$shape == 1) &&
-    length(unique(g$shift)) == 1L && g$scale[1] == 0 && all(g$scale[-1] > 0)
+  ok <- inherits(g, "gammamix") && length(g$pi) >= 1L &&
+    length(g$scale) == length(g$pi) && length(g$shape) == length(g$pi) &&
+    length(g$shift) == length(g$pi) &&
+    all(is.finite(g$pi)) && all(g$pi >= 0) && sum(g$pi) > 0 &&
+    all(g$shape == 1) && all(is.finite(g$shift)) &&
+    length(unique(g$shift)) == 1L && all(is.finite(g$scale)) &&
+    g$scale[1] == 0 && all(g$scale[-1] > 0)
   if (!ok) {
-    stop("g_init must be a \"gammamix\" with all shapes 1, one common shift, ",
-         "scale[1] = 0 (the point mass) and positive other scales.", call. = FALSE)
+    stop("g_init must be a \"gammamix\" with all shapes 1, one common finite shift, ",
+         "scale[1] = 0 (the point mass), positive finite other scales, and ",
+         "non-negative weights with a positive sum.", call. = FALSE)
   }
   invisible(g)
+}
+
+## Maximum-likelihood mixture weights for the component log-likelihood matrix
+## `ll` (n x K). Columns whose scaled likelihood underflows to zero in every row
+## cannot carry weight at the optimum: they are dropped before mixsqp (whose own
+## removal of such columns drops the matrix dimensions when n = 1, and warns)
+## and get weight 0. With a single observation the optimum is closed-form: all
+## weight on the component with the largest likelihood.
+.expmix_mle_weights <- function(ll, pi_init = NULL, control = NULL) {
+  n <- nrow(ll)
+  K <- ncol(ll)
+  ll_max <- ll[cbind(seq_len(n), max.col(ll, ties.method = "first"))]
+  L <- exp(ll - ll_max)
+  w <- numeric(K)
+  if (n == 1L) {
+    w[which.max(ll[1L, ])] <- 1
+    return(w)
+  }
+  keep <- colSums(L) > 0
+  if (sum(keep) == 1L) {
+    w[keep] <- 1
+    return(w)
+  }
+  ## Rows of L have maximum 1, so a small eps is safe; mixsqp's default
+  ## (1e-8) stops short of the optimum on fine, near-collinear grids.
+  ctrl <- utils::modifyList(
+    list(verbose = FALSE, eps = 1e-12, convtol.sqp = 1e-10, tol.svd = 0,
+         normalize.rows = FALSE),
+    as.list(control)
+  )
+  Lk <- L[, keep, drop = FALSE]
+  ## Warm start (e.g. flashier backfit): skip mixsqp's initial EM steps.
+  ctrl_warm <- utils::modifyList(list(numiter.em = 0), ctrl)
+  norm_w <- function(v) {
+    v <- pmax(v, 0)
+    v / sum(v)
+  }
+  wk <- norm_w(if (is.null(pi_init)) {
+    mixsqp::mixsqp(Lk, control = ctrl)$x
+  } else {
+    mixsqp::mixsqp(Lk, x0 = pmax(pi_init[keep], 1e-8), control = ctrl_warm)$x
+  })
+  ## mixsqp can stop at a non-optimal vertex of the simplex and still report
+  ## convergence (e.g. cold starts on near-collinear columns, s >> scales).
+  ## The weight problem is convex, so check the KKT conditions
+  ## max_k mean_i L_ik / (L w)_i <= 1 and restart from the returned point,
+  ## moved off the boundary, until they hold.
+  loglik_w <- function(v) sum(log(as.vector(Lk %*% v)))
+  kkt_gap <- function(v) max(colMeans(Lk / as.vector(Lk %*% v))) - 1
+  for (i in seq_len(5L)) {
+    if (!(kkt_gap(wk) > 1e-7)) break
+    w_new <- norm_w(mixsqp::mixsqp(Lk, x0 = pmax(wk, 1e-8), control = ctrl_warm)$x)
+    if (!(loglik_w(w_new) >= loglik_w(wk) - 1e-10)) break
+    wk <- w_new
+  }
+  w[keep] <- wk
+  w
+}
+
+## Canonical grid and weights of a checked gammamix: exponential scales sorted
+## and unique (weights of duplicates summed), point-mass weight first.
+.expmix_canon_grid <- function(g) {
+  pi <- as.numeric(g$pi) / sum(g$pi)
+  sc <- as.numeric(g$scale[-1])
+  wp <- pi[-1]
+  o <- order(sc)
+  sc <- sc[o]
+  wp <- wp[o]
+  if (anyDuplicated(sc)) {
+    u <- unique(sc)
+    wp <- vapply(u, function(v) sum(wp[sc == v]), numeric(1))
+    sc <- u
+  }
+  list(grid = sc, pi = c(pi[1], wp))
+}
+
+## Extend a warm-start grid (ratio `mult`) so that it covers the default range:
+## downward when its smallest scale is more than one step above `lo` =
+## min(s) / 10, and upward to `hi` = 2 max(x - mode) when it no longer reaches
+## max(x - mode). New scales start with weight 0, so a warm start can neither
+## truncate the prior nor lock in the lower end of an earlier, noisier fit.
+.expmix_extend_grid <- function(grid, pi, lo, reach, hi, mult) {
+  low <- numeric(0)
+  g_min <- grid[1L]
+  while (g_min > lo * mult * (1 + 1e-10)) {
+    g_min <- g_min / mult
+    low <- c(g_min, low)
+  }
+  high <- numeric(0)
+  if (grid[length(grid)] < reach) {
+    g_max <- grid[length(grid)]
+    while (g_max < hi * (1 - 1e-10)) {
+      g_max <- g_max * mult
+      high <- c(high, g_max)
+    }
+  }
+  list(grid = c(low, grid, high),
+       pi = c(pi[1L], rep(0, length(low)), pi[-1L], rep(0, length(high))))
+}
+
+## Log marginal likelihood and posterior component weights given weights `w`.
+## The row scaling uses only components with positive weight, so a zero-weight
+## component with a much larger likelihood (e.g. a fixed all-null prior) cannot
+## underflow the mixture likelihood to zero.
+.expmix_posterior_weights <- function(ll, w) {
+  n <- nrow(ll)
+  log_w <- rep(-Inf, length(w))
+  log_w[w > 0] <- log(w[w > 0])
+  lw <- ll + rep(log_w, each = n)
+  lw_max <- lw[cbind(seq_len(n), max.col(lw, ties.method = "first"))]
+  E <- exp(lw - lw_max)
+  lik_rows <- rowSums(E)
+  list(W = E / lik_rows, loglik_rows = lw_max + log(lik_rows))
 }
 
 #' Scale mixture of exponentials (non-negative) ebnm solver
@@ -177,14 +296,25 @@
 #' **Grid.** With `scale = "estimate"` the grid runs from `min(s) / 10` to
 #' `2 * max(x - mode)` in multiples of `mult`. If `g_init` is supplied its grid
 #' is reused (and its weights are the starting point of the optimization),
-#' unless `scale` is given explicitly. A warm-start grid that no longer reaches
-#' `max(x - mode)` is replaced by the default grid, so warm starts inside
-#' flashier's backfit cannot truncate the prior.
+#' unless `scale` is given explicitly. A warm-start grid is extended (in
+#' multiples of `mult`, new scales starting at weight 0) when it no longer
+#' reaches `max(x - mode)`, or when its smallest scale lies more than one step
+#' above `min(s) / 10`, so warm starts inside flashier's backfit can neither
+#' truncate the prior nor keep the coarse lower end of an earlier fit.
+#'
+#' **Weights.** The weights are fitted by [mixsqp::mixsqp()]. Because mixsqp can
+#' stop at a non-optimal vertex of the simplex while reporting convergence, the
+#' optimality (KKT) conditions of this convex problem are checked afterwards
+#' and mixsqp is restarted from its solution until they hold.
 #'
 #' @param x Vector of observations.
-#' @param s Vector of standard errors (or a scalar), all positive and finite.
+#' @param s Vector of standard errors (or a scalar), finite. As in `ebnm`,
+#'   non-positive values (flashier passes `s = 0` for fixed elements) are
+#'   replaced by a small positive value, with a warning.
 #' @param mode Location of the point mass and lower end of the support. Fixed
-#'   (not estimated); default 0.
+#'   (not estimated); default 0. If `g_init` is supplied and `mode` is not, the
+#'   mode is `g_init`'s shift; an explicit `mode` re-centres `g_init`. Ignored
+#'   (with a warning if it conflicts) when `fix_g = TRUE`.
 #' @param scale Either `"estimate"` (default grid, see Details) or a numeric
 #'   vector of positive exponential scales \eqn{\sigma_k} (the point mass is
 #'   always added).
@@ -203,9 +333,13 @@
 #'   (columns `mean`, `sd`, `second_moment`, `lfsr` as requested), `fitted_g`
 #'   (class `"gammamix"`, as in [ebnm::ebnm_point_exponential()]: `pi`,
 #'   `shape` (all 1), `scale` with `scale[1] = 0` for the point mass, and
-#'   `shift` = `mode`), `log_likelihood` (class `"logLik"`) and, if requested,
-#'   `posterior_sampler`. The local false sign rate is the posterior
-#'   probability that \eqn{\theta_j = m}.
+#'   `shift` = `mode`), `log_likelihood` (class `"logLik"`, with `df` the
+#'   number of free weights, 0 when `fix_g = TRUE`) and, if requested,
+#'   `posterior_sampler`. The local false sign rate is
+#'   \eqn{\min\{P(\theta_j \ge 0), P(\theta_j \le 0)\}} under the posterior:
+#'   the posterior probability that \eqn{\theta_j = 0} when `mode = 0`, 0 when
+#'   `mode > 0` (the support lies above 0), and
+#'   \eqn{\min\{P(\theta_j > 0), P(\theta_j < 0)\}} when `mode < 0`.
 #'
 #' @examples
 #' set.seed(1)
@@ -225,15 +359,32 @@ ebnm_scale_exponential <- function(x,
                                    output = ebnm::ebnm_output_default(),
                                    mult = sqrt(2),
                                    control = NULL) {
+  mode_given <- !missing(mode)
+  if (length(x) < 1L) {
+    stop("x must have at least one observation.", call. = FALSE)
+  }
   if (length(s) == 1L) s <- rep(s, length(x))
   if (length(s) != length(x)) {
     stop("s must be a scalar or have the same length as x.", call. = FALSE)
   }
-  if (any(!is.finite(x)) || any(!is.finite(s)) || any(s <= 0)) {
-    stop("x must be finite and s must be positive and finite.", call. = FALSE)
+  if (!is.numeric(x) || any(!is.finite(x)) || !is.numeric(s) || anyNA(s) ||
+      any(is.infinite(s))) {
+    stop("x must be finite and s must be finite.", call. = FALSE)
+  }
+  if (any(s <= 0)) {
+    ## As ebnm (handle_standard_errors): flashier passes s = 0 for fixed
+    ## elements (e.g. its posterior sampler on partially fixed factors).
+    s_min <- if (any(s > 0)) min(s[s > 0]) else Inf
+    s_small <- min(s_min, (max(x) - min(x)) * sqrt(.Machine$double.eps))
+    if (!(s_small > 0)) s_small <- sqrt(.Machine$double.eps) * max(1, abs(x))
+    s[s <= 0] <- s_small
+    warning("Nonpositive SEs have been replaced by small positive SEs.", call. = FALSE)
   }
   if (!is.numeric(mode) || length(mode) != 1L || !is.finite(mode)) {
     stop("mode must be a single finite number.", call. = FALSE)
+  }
+  if (!is.numeric(mult) || length(mult) != 1L || !is.finite(mult) || mult <= 1) {
+    stop("mult must be a single finite number > 1.", call. = FALSE)
   }
   if (!is.null(g_init)) .expmix_check_g(g_init)
   if (fix_g && is.null(g_init)) {
@@ -242,50 +393,47 @@ ebnm_scale_exponential <- function(x,
 
   pi_init <- NULL
   if (fix_g) {
+    if ((mode_given && mode != g_init$shift[1]) || !identical(scale, "estimate")) {
+      warning("mode and scale parameters are ignored when g is fixed.", call. = FALSE)
+    }
     mode <- g_init$shift[1]
     grid <- g_init$scale[-1]
-  } else if (!identical(scale, "estimate")) {
-    if (!is.numeric(scale) || any(!is.finite(scale)) || any(scale <= 0)) {
-      stop("scale must be \"estimate\" or a vector of positive scales.", call. = FALSE)
-    }
-    grid <- sort(scale)
-  } else if (!is.null(g_init) && g_init$shift[1] == mode &&
-             max(g_init$scale) >= max(x - mode)) {
-    grid <- g_init$scale[-1]
-    pi_init <- g_init$pi
   } else {
-    grid <- .expmix_default_scale(x, s, mode, mult)
+    ## With g_init and no explicit mode, the mode is g_init's (as in ebnm);
+    ## an explicit mode re-centres g_init's grid and weights.
+    if (!is.null(g_init) && !mode_given) mode <- g_init$shift[1]
+    if (!identical(scale, "estimate")) {
+      if (!is.numeric(scale) || length(scale) < 1L || any(!is.finite(scale)) ||
+          any(scale <= 0)) {
+        stop("scale must be \"estimate\" or a vector of positive scales.", call. = FALSE)
+      }
+      grid <- sort(unique(as.numeric(scale)))
+    } else if (!is.null(g_init) && length(g_init$scale) > 1L) {
+      cg <- .expmix_canon_grid(g_init)
+      reach <- max(x - mode)
+      ext <- .expmix_extend_grid(cg$grid, cg$pi, lo = min(s) / 10, reach = reach,
+                                 hi = max(2 * reach, min(s) / 10 * mult), mult = mult)
+      grid <- ext$grid
+      pi_init <- ext$pi
+    } else {
+      grid <- .expmix_default_scale(x, s, mode, mult)
+    }
   }
 
   comp <- .expmix_components(x, s, mode, grid)
   ll <- comp$ll
   z <- comp$z
-  ll_max <- ll[cbind(seq_along(x), max.col(ll, ties.method = "first"))]
-  L <- exp(ll - ll_max)
 
   if (fix_g) {
-    w <- g_init$pi
-  } else {
-    ## Rows of L have maximum 1, so a small eps is safe; mixsqp's default
-    ## (1e-8) stops short of the optimum on fine, near-collinear grids.
-    ctrl <- utils::modifyList(
-      list(verbose = FALSE, eps = 1e-12, convtol.sqp = 1e-10, tol.svd = 0,
-           normalize.rows = FALSE),
-      as.list(control)
-    )
-    w <- if (is.null(pi_init)) {
-      mixsqp::mixsqp(L, control = ctrl)$x
-    } else {
-      ## Warm start (e.g. flashier backfit): skip mixsqp's initial EM steps.
-      ctrl <- utils::modifyList(list(numiter.em = 0), ctrl)
-      mixsqp::mixsqp(L, x0 = pmax(pi_init, 1e-8), control = ctrl)$x
-    }
-    w <- pmax(w, 0)
+    w <- as.numeric(g_init$pi)
     w <- w / sum(w)
+  } else {
+    w <- .expmix_mle_weights(ll, pi_init, control)
   }
 
-  lik_rows <- as.vector(L %*% w)
-  loglik <- sum(log(lik_rows) + ll_max)
+  pw <- .expmix_posterior_weights(ll, w)
+  W <- pw$W
+  loglik <- sum(pw$loglik_rows)
 
   g <- .expmix_g(w, grid, mode)
   retlist <- list()
@@ -299,8 +447,8 @@ ebnm_scale_exponential <- function(x,
     c("posterior_mean", "posterior_sd", "posterior_second_moment", "lfsr")
   )
   if (length(want_post) > 0 || "posterior_sampler" %in% output) {
-    ## Posterior component weights (n x (K + 1)).
-    W <- (L * rep(w, each = length(x))) / lik_rows
+    ## Posterior component weights W (n x (K + 1)) come from
+    ## .expmix_posterior_weights() above.
     ## theta - mode = s * Z, Z ~ N(-t, 1) truncated to [0, Inf).
     hbar <- rowSums(W[, -1, drop = FALSE] * comp$h)
     m1 <- s * hbar
@@ -329,7 +477,7 @@ ebnm_scale_exponential <- function(x,
     retlist$log_likelihood <- structure(
       loglik,
       class = "logLik",
-      df = length(grid),
+      df = if (fix_g) 0L else length(grid),
       nobs = length(x)
     )
   }

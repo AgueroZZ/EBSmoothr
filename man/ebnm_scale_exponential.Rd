@@ -19,10 +19,14 @@ ebnm_scale_exponential(
 \arguments{
 \item{x}{Vector of observations.}
 
-\item{s}{Vector of standard errors (or a scalar), all positive and finite.}
+\item{s}{Vector of standard errors (or a scalar), finite. As in \code{ebnm},
+non-positive values (flashier passes \code{s = 0} for fixed elements) are
+replaced by a small positive value, with a warning.}
 
 \item{mode}{Location of the point mass and lower end of the support. Fixed
-(not estimated); default 0.}
+(not estimated); default 0. If \code{g_init} is supplied and \code{mode} is not, the
+mode is \code{g_init}'s shift; an explicit \code{mode} re-centres \code{g_init}. Ignored
+(with a warning if it conflicts) when \code{fix_g = TRUE}.}
 
 \item{scale}{Either \code{"estimate"} (default grid, see Details) or a numeric
 vector of positive exponential scales \eqn{\sigma_k} (the point mass is
@@ -48,9 +52,13 @@ An object of class \code{"ebnm"} with elements \code{data}, \code{posterior}
 (columns \code{mean}, \code{sd}, \code{second_moment}, \code{lfsr} as requested), \code{fitted_g}
 (class \code{"gammamix"}, as in \code{\link[ebnm:ebnm_point_exponential]{ebnm::ebnm_point_exponential()}}: \code{pi},
 \code{shape} (all 1), \code{scale} with \code{scale[1] = 0} for the point mass, and
-\code{shift} = \code{mode}), \code{log_likelihood} (class \code{"logLik"}) and, if requested,
-\code{posterior_sampler}. The local false sign rate is the posterior
-probability that \eqn{\theta_j = m}.
+\code{shift} = \code{mode}), \code{log_likelihood} (class \code{"logLik"}, with \code{df} the
+number of free weights, 0 when \code{fix_g = TRUE}) and, if requested,
+\code{posterior_sampler}. The local false sign rate is
+\eqn{\min\{P(\theta_j \ge 0), P(\theta_j \le 0)\}} under the posterior:
+the posterior probability that \eqn{\theta_j = 0} when \code{mode = 0}, 0 when
+\code{mode > 0} (the support lies above 0), and
+\eqn{\min\{P(\theta_j > 0), P(\theta_j < 0)\}} when \code{mode < 0}.
 }
 \description{
 Solves the empirical Bayes normal means problem
@@ -80,9 +88,16 @@ accurate when \eqn{s_j \gg \sigma_k}, a regime where
 \strong{Grid.} With \code{scale = "estimate"} the grid runs from \code{min(s) / 10} to
 \code{2 * max(x - mode)} in multiples of \code{mult}. If \code{g_init} is supplied its grid
 is reused (and its weights are the starting point of the optimization),
-unless \code{scale} is given explicitly. A warm-start grid that no longer reaches
-\code{max(x - mode)} is replaced by the default grid, so warm starts inside
-flashier's backfit cannot truncate the prior.
+unless \code{scale} is given explicitly. A warm-start grid is extended (in
+multiples of \code{mult}, new scales starting at weight 0) when it no longer
+reaches \code{max(x - mode)}, or when its smallest scale lies more than one step
+above \code{min(s) / 10}, so warm starts inside flashier's backfit can neither
+truncate the prior nor keep the coarse lower end of an earlier fit.
+
+\strong{Weights.} The weights are fitted by \code{\link[mixsqp:mixsqp]{mixsqp::mixsqp()}}. Because mixsqp can
+stop at a non-optimal vertex of the simplex while reporting convergence, the
+optimality (KKT) conditions of this convex problem are checked afterwards
+and mixsqp is restarted from its solution until they hold.
 }
 \examples{
 set.seed(1)

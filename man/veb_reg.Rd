@@ -42,10 +42,16 @@ coefficients \eqn{\theta_j}: one of \code{"point_normal"}, \code{"point_exponent
 when \code{fix_g = TRUE}, where \code{g_init} specifies the prior).}
 
 \item{scale}{Either \code{"estimate"} (default) or positive prior scale(s)
-(ignored when \code{fix_g = TRUE}).}
+(ignored when \code{fix_g = TRUE}): a positive scalar for \code{"point_normal"},
+\code{"normal"} and \code{"point_exponential"}, or a grid of scales for
+\code{"normal_scale_mixture"} (a point mass at the mode is always added) and
+\code{"scale_exponential"}.}
 
 \item{g_init}{Optional initial prior object (\code{"normalmix"} or \code{"gammamix"}).
-Required when \code{fix_g = TRUE}.}
+Required when \code{fix_g = TRUE}. With \code{fix_g = FALSE} it only supplies
+starting values (mixture weights and scales or grid); the prior mode is
+always \code{mode}, so a \code{g_init} centred elsewhere is re-centred at \code{mode}, and
+a fixed \code{scale} takes precedence over the scales of \code{g_init}.}
 
 \item{fix_g}{Logical; if \code{TRUE}, hold \code{g_init} fixed and run only the
 variational E-step.}
@@ -60,12 +66,14 @@ variational E-step.}
 \item{ridge}{Relative ridge penalty used when \code{init = "ridge"} (default
 \code{0.05}).}
 
-\item{maxiter}{Maximum number of variational EM iterations (default \code{100L}).}
+\item{maxiter}{Maximum number of variational EM iterations (a positive
+integer, default \code{100L}).}
 
 \item{tol}{Relative convergence tolerance (default \code{1e-7}).}
 
 \item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
-\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
+\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs (diagonal observed Gram
+matrix) when \code{fix_g = FALSE}; ignored otherwise.}
 }
 \value{
 An object of class \code{c("veb_reg", "ebnm", "list")} containing (as
@@ -74,15 +82,31 @@ requested by \code{output}):
 \item \code{data}: data frame with columns \code{x} and \code{s}.
 \item \code{posterior}: data frame of curve/predictor moments on
 \eqn{\ell = \Phi \theta} (\code{mean}, \code{sd}, \code{second_moment}, \code{lfsr}).
+The local false sign rate
+\eqn{P(\ell_i = 0) + \min\{P(\ell_i > 0), P(\ell_i < 0)\}} is
+computed under the factorized variational posterior. It is exact for
+rows of \eqn{\Phi} with one non-zero entry, for rows whose non-zero
+entries share a sign under a sign-constrained prior (exponential
+families with \code{mode >= 0}), and for the normal families whenever a row
+has at most 4096 combinations of posterior mixture components.
+Otherwise each coefficient's posterior is reduced to fewer components
+(its point mass kept exactly, neighbouring components merged by moment
+matching; exponential-family posteriors always become a point mass plus
+one normal); for rows with more than 11 non-zero entries the
+coefficients that contribute least variance are combined into one term
+whose joint point mass is exact and whose continuous part is a normal
+with matching mean and variance.
 \item \code{coef}: data frame of coefficient moments on \eqn{\theta} (\code{mean},
 \code{sd}, \code{second_moment}, \code{lfsr}).
 \item \code{fitted_g}: estimated (or fixed) 1-D prior \eqn{\hat{g}}.
 \item \code{log_likelihood}: variational lower bound (ELBO), of class
-\code{"logLik"}.
+\code{"logLik"}, with \code{df} the number of estimated prior parameters (0 when
+\code{fix_g = TRUE}).
 \item \code{posterior_sampler}: function \verb{function(nsamp)} drawing \verb{nsamp x T}
 variational posterior samples of \eqn{\ell = \Phi \theta} (when
 \code{"posterior_sampler" \%in\% output}).
-\item \code{diagnostics}: list with \code{elbo_trace}, \code{n_iter}, and \code{ll_zero}.
+\item \code{diagnostics}: list with \code{elbo_trace}, \code{n_iter}, \code{ll_zero}, and
+\code{converged} (\code{FALSE} when variational EM stopped at \code{maxiter}).
 }
 }
 \description{
@@ -114,5 +138,5 @@ fit_pn <- veb_reg(x, s = 0.25, Phi = B, prior_family = "point_normal")
 \references{
 Kim, Y., Wang, W., Carbonetto, P., & Stephens, M. (2024). A flexible
 empirical Bayes approach to multiple linear regression, and connections with
-penalized regression. \emph{Journal of Machine Learning Research}, 25(185), 1–59.
+penalized regression. \emph{Journal of Machine Learning Research}, 25(185), 1--59.
 }

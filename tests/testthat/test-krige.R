@@ -181,3 +181,39 @@ test_that("Matern fem on a fine mesh converges to the Neumann (unextended) or st
   expect_identical(attr(krige_GP(fit2, st2, cbind(0.5, 0.5)), "boundary"), "stationary")
   expect_error(krige_GP(fit2, st2, cbind(0.5, 0.5), boundary = "neumann"), "only available for 1-d")
 })
+
+test_that("krige_flash fem refuses undetermined representations; flash_ebnm_data handles fixed S and empty rows", {
+  skip_if_not_installed("flashier")
+  set.seed(5)
+  loc <- cbind(runif(30), runif(30))
+  Y <- outer(sin(2 * loc[, 1]) + cos(3 * loc[, 2]), rnorm(40)) + matrix(rnorm(30 * 40, 0, 0.3), 30, 40)
+  st <- Matern_setup(loc, alpha = 2)
+  fl <- flashier::flash(Y, ebnm_fn = list(ebnm_Matern_generator(setup = st), ebnm::ebnm_point_normal),
+                        greedy_Kmax = 1, var_type = 0, backfit = FALSE, verbose = 0)
+  expect_error(krige_flash(fl, st, rbind(c(0.5, 0.5)), method = "fem"), "not determined")
+
+  set.seed(4)
+  tt <- seq(0, 1, length.out = 20)
+  Y1 <- outer(sin(2 * pi * tt), rnorm(30)) + matrix(rnorm(600, 0, 0.3), 20, 30)
+  gen <- ebnm_Matern_generator(setup = Matern_setup(tt))
+  fl1 <- flashier::flash(Y1, S = runif(20, 0.2, 0.4), var_type = NULL,
+                         ebnm_fn = list(gen, ebnm::ebnm_normal), greedy_Kmax = 1, verbose = 0)
+  d1 <- flash_ebnm_data(fl1, 1)
+  expect_length(d1$x, 20)
+
+  ## A row with no data: flashier passes x = 0, s = Inf (veb_reg accepts s = Inf).
+  Y2 <- Y1; Y2[7, ] <- NA
+  gen_v <- veb_reg_generator(bspline_basis(tt, df = 8), prior_family = "point_normal")
+  fl2 <- flashier::flash(Y2, ebnm_fn = list(gen_v, ebnm::ebnm_normal), greedy_Kmax = 1,
+                         var_type = 0, verbose = 0)
+  d2 <- flash_ebnm_data(fl2, 1)
+  expect_equal(d2$x[7], 0)
+  expect_true(is.infinite(d2$s[7]))
+  ## krige_GP ignores x where s = Inf.
+  st1 <- Matern_setup(tt)
+  f1 <- ebnm_Matern_generator(setup = st1)(sin(2 * pi * tt), rep(0.2, 20))
+  xx <- f1$data$x; xx[4] <- NaN
+  ss <- f1$data$s; ss[4] <- Inf
+  kg <- krige_GP(list(x = xx, s = ss, g = f1$fitted_g), st1, c(0.2, 0.7))
+  expect_true(all(is.finite(kg$mean)))
+})

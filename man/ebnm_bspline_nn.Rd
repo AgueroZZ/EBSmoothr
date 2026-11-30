@@ -40,16 +40,20 @@ and are interpolated through \eqn{\Phi \theta}.}
 
 \item{df}{Degrees of freedom (number of B-spline basis columns \eqn{M \ge \mathrm{degree} + 1}).}
 
-\item{degree}{Spline polynomial degree (default \code{3L} for cubic \eqn{C^2} B-splines).}
+\item{degree}{Spline polynomial degree, a positive integer (default \code{3L} for
+cubic \eqn{C^2} B-splines).}
 
 \item{support}{Length-2 numeric vector giving the domain boundaries
 (defaults to \code{range(t)}).}
 
-\item{prior_family}{Non-negative coefficient prior passed to \code{\link[=veb_reg]{veb_reg()}},
-default \code{"point_exponential"} (or \code{"scale_exponential"}).}
+\item{prior_family}{Non-negative coefficient prior passed to \code{\link[=veb_reg]{veb_reg()}}:
+\code{"point_exponential"} (default) or \code{"scale_exponential"}.}
 
 \item{g_init}{Optional initial prior object (\code{"normalmix"} or \code{"gammamix"}).
-Required when \code{fix_g = TRUE}.}
+Required when \code{fix_g = TRUE}. With \code{fix_g = FALSE} it only supplies
+starting values (mixture weights and scales or grid); the prior mode is
+always \code{mode}, so a \code{g_init} centred elsewhere is re-centred at \code{mode}, and
+a fixed \code{scale} takes precedence over the scales of \code{g_init}.}
 
 \item{fix_g}{Logical; if \code{TRUE}, hold \code{g_init} fixed and run only the
 variational E-step.}
@@ -57,8 +61,8 @@ variational E-step.}
 \item{output}{Character vector of requested outputs, following
 \code{\link[ebnm:ebnm]{ebnm::ebnm_output_default()}} and \code{\link[ebnm:ebnm]{ebnm::ebnm_output_all()}}.}
 
-\item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
-\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
+\item{...}{Further arguments passed to \code{\link[=veb_reg]{veb_reg()}} (e.g. \code{maxiter}, \code{tol});
+the prior mode is fixed at 0.}
 }
 \value{
 \code{ebnm_bspline_nn()} returns an object of class \code{c("veb_reg", "ebnm", "list")}

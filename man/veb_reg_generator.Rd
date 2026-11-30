@@ -29,7 +29,10 @@ coefficients \eqn{\theta_j}: one of \code{"point_normal"}, \code{"point_exponent
 when \code{fix_g = TRUE}, where \code{g_init} specifies the prior).}
 
 \item{scale}{Either \code{"estimate"} (default) or positive prior scale(s)
-(ignored when \code{fix_g = TRUE}).}
+(ignored when \code{fix_g = TRUE}): a positive scalar for \code{"point_normal"},
+\code{"normal"} and \code{"point_exponential"}, or a grid of scales for
+\code{"normal_scale_mixture"} (a point mass at the mode is always added) and
+\code{"scale_exponential"}.}
 
 \item{init}{Initialization strategy for active coefficients: \code{"ridge"}
 (default, diagonally preconditioned ridge WLS as recommended by Kim et al.,
@@ -38,12 +41,14 @@ when \code{fix_g = TRUE}, where \code{g_init} specifies the prior).}
 \item{ridge}{Relative ridge penalty used when \code{init = "ridge"} (default
 \code{0.05}).}
 
-\item{maxiter}{Maximum number of variational EM iterations (default \code{100L}).}
+\item{maxiter}{Maximum number of variational EM iterations (a positive
+integer, default \code{100L}).}
 
 \item{tol}{Relative convergence tolerance (default \code{1e-7}).}
 
 \item{...}{Additional arguments passed to \code{\link[ebnm:ebnm]{ebnm::ebnm()}} or
-\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs when \code{fix_g = FALSE}.}
+\code{\link[=ebnm_scale_exponential]{ebnm_scale_exponential()}} on orthogonal designs (diagonal observed Gram
+matrix) when \code{fix_g = FALSE}; ignored otherwise.}
 }
 \value{
 A function with signature \verb{(x, s, g_init = NULL, fix_g = FALSE, output = ebnm::ebnm_output_default())}.

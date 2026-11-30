@@ -43,6 +43,9 @@
 
   if (d == 1L) {
     loc1 <- as.numeric(loc_mat[, 1])
+    if (length(unique(loc1)) < 2L) {
+      stop("Matern smoothing needs at least two distinct locations.", call. = FALSE)
+    }
     mesh <- fmesher::fm_mesh_1d(loc = loc1)
     A <- fmesher::fm_basis(mesh, loc = loc1)
     return(list(mesh = mesh, A = Matrix::Matrix(A, sparse = TRUE)))
@@ -57,6 +60,9 @@
   if (length(max.edge) == 1L) max.edge <- c(max.edge, max.edge)
   if (length(max.edge) != 2L) stop("For d = 2, max.edge must be NULL, length-1, or length-2.")
 
+  if (nrow(unique(loc_mat)) < 3L) {
+    stop("Two-dimensional Matern smoothing needs at least three distinct locations.", call. = FALSE)
+  }
   mesh <- fmesher::fm_mesh_2d_inla(loc = loc_mat, max.edge = max.edge)
   A <- fmesher::fm_basis(mesh, loc = loc_mat)
   list(mesh = mesh, A = Matrix::Matrix(A, sparse = TRUE))
@@ -404,6 +410,15 @@ Matern_setup <- function(locations,
 #' @description Creates an object representing a stationary Matern prior,
 #' parameterized by \code{theta = log(range)} and the latent-field marginal
 #' standard deviation \code{sigma}.
+#'
+#' @details \code{sigma} is the marginal standard deviation of the stationary
+#' SPDE solution. The one-dimensional mesh is not extended beyond the data, so
+#' the SPDE has Neumann boundaries at the outermost locations, and the prior
+#' standard deviation there is larger than \code{sigma} (about 1.4 \code{sigma}
+#' for a range much shorter than the domain). When the range is comparable to or
+#' longer than the domain the prior standard deviation exceeds \code{sigma}
+#' everywhere (about 4.8 \code{sigma} at a range of 20 times the domain on the
+#' unit interval).
 #'
 #' @param theta Numeric scalar. Log-transformed range parameter. Defaults to
 #'   \code{NULL}.

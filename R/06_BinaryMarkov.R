@@ -131,7 +131,22 @@
   beta
 }
 
+# flip_prob = 0: only the two constant sequences have prior mass. The scaled
+# recursion cannot be used then (with no mixing, an underflowed filtered
+# probability meets an underflowed emission and gives 0 / 0), so use the
+# closed form: log-likelihood and the posterior probability of all ones.
+.binary_markov_constant_fit <- function(em, pi1) {
+  le <- em$log_emission
+  l0 <- log(1 - pi1) + sum(le[, 1L])
+  l1 <- log(pi1) + sum(le[, 2L])
+  m <- max(l0, l1)
+  if (!is.finite(m)) return(list(log_likelihood = -Inf, prob_one = NaN))
+  ll <- m + log(exp(l0 - m) + exp(l1 - m))
+  list(log_likelihood = ll, prob_one = exp(l1 - ll))
+}
+
 .binary_markov_log_likelihood <- function(em, flip_prob, pi1) {
+  if (flip_prob <= 0) return(.binary_markov_constant_fit(em, pi1)$log_likelihood)
   .binary_markov_scaled_forward(em, .binary_markov_transition(flip_prob, pi1),
                                 c(1 - pi1, pi1))$log_likelihood
 }
@@ -375,10 +390,17 @@ ebnm_binary_markov <- function(x,
     # 1-D search for flip_prob at fixed pi1 (exact profile; endpoints evaluated)
     search_flip <- function(p) {
       interval <- c(fbounds[1L], min(fbounds[2L], .binary_markov_flip_upper(p)))
-      opt <- stats::optimize(function(q) -loglik(q, p), interval = interval)
+      if (interval[1L] > interval[2L]) {
+        stop("`flip_prob_bounds[1]` (", interval[1L], ") exceeds the largest feasible ",
+             "flip_prob 2 * pi1 * (1 - pi1) = ", signif(interval[2L], 6), " at pi1 = ", p, ".",
+             call. = FALSE)
+      }
+      opt <- if (interval[1L] < interval[2L]) {
+        stats::optimize(function(q) -loglik(q, p), interval = interval)
+      } else list(minimum = interval[1L], objective = -loglik(interval[1L], p))
       cand <- unique(c(interval[1L], opt$minimum, interval[2L]))
       cand_ll <- vapply(cand, function(q) loglik(q, p), numeric(1))
-      list(flip_prob = cand[which.max(cand_ll)], log_likelihood = max(cand_ll),
+      list(flip_prob = cand[which.max(cand_ll)], log_likelihood = cand_ll[which.max(cand_ll)],
            interval = interval, optimizer_minimum = opt$minimum,
            optimizer_objective = opt$objective, candidate_flip_prob = cand,
            candidate_log_likelihood = cand_ll)
@@ -414,6 +436,13 @@ ebnm_binary_markov <- function(x,
     } else {
       # Both free: optimize on an unconstrained scale that respects
       # pi1_bounds and flip_prob <= min(upper bound, 2 * pi1 * (1 - pi1)).
+      ## flip_prob >= flip_prob_bounds[1] needs 2 pi1 (1 - pi1) >= flip_prob_bounds[1].
+      hw <- sqrt(max(1 - 2 * fbounds[1L], 0)) / 2
+      pbounds <- c(max(pbounds[1L], 0.5 - hw), min(pbounds[2L], 0.5 + hw))
+      if (fbounds[1L] > 0.5 || pbounds[1L] > pbounds[2L]) {
+        stop("`flip_prob_bounds[1]` is larger than 2 * pi1 * (1 - pi1) for every pi1 ",
+             "within `pi1_bounds`.", call. = FALSE)
+      }
       to_par <- function(z) {
         p <- pbounds[1L] + (pbounds[2L] - pbounds[1L]) * stats::plogis(z[1L])
         hi <- min(fbounds[2L], .binary_markov_flip_upper(p))
@@ -463,10 +492,28 @@ ebnm_binary_markov <- function(x,
 
   P <- .binary_markov_transition(fit_flip, fit_pi1)
   init <- c(1 - fit_pi1, fit_pi1)
-  fwd <- .binary_markov_scaled_forward(em, P, init)
-  beta <- .binary_markov_scaled_backward(em, P, fwd$scale)
-  gamma <- fwd$alpha * beta
-  prob_one <- gamma[, 2L] / rowSums(gamma)
+  if (fit_flip > 0) {
+    fwd <- .binary_markov_scaled_forward(em, P, init)
+    beta <- .binary_markov_scaled_backward(em, P, fwd$scale)
+    gamma <- fwd$alpha * beta
+    prob_one <- gamma[, 2L] / rowSums(gamma)
+    sampler <- .binary_markov_ffbs_sampler(fwd$alpha, P)
+    transitions <- function() .binary_markov_pair_probabilities(em, P, fwd$alpha, beta, fwd$scale)
+  } else {
+    cf <- .binary_markov_constant_fit(em, fit_pi1)
+    fwd <- list(log_likelihood = cf$log_likelihood)
+    p_all <- cf$prob_one
+    prob_one <- rep(p_all, n)
+    sampler <- function(nsamp) matrix(stats::rbinom(nsamp, 1L, p_all), nsamp, n)
+    transitions <- function() {
+      if (n == 1L) {
+        return(.binary_markov_pair_probabilities(em, P, matrix(0, 1L, 2L), matrix(1, 1L, 2L), 1))
+      }
+      i <- seq_len(n - 1L)
+      data.frame(from = i, to = i + 1L, prob_00 = 1 - p_all, prob_01 = 0, prob_10 = 0,
+                 prob_11 = p_all, prob_flip = 0)
+    }
+  }
   fitted_g <- BinaryMarkov(fit_flip, fit_pi1)
   n_estimated <- sum(profile$estimated)
 
@@ -480,7 +527,7 @@ ebnm_binary_markov <- function(x,
     }
     if ("fitted_g" %in% output) out$fitted_g <- fitted_g
     if ("log_likelihood" %in% output) out$log_likelihood <- fwd$log_likelihood
-    if ("posterior_sampler" %in% output) out$posterior_sampler <- .binary_markov_ffbs_sampler(fwd$alpha, P)
+    if ("posterior_sampler" %in% output) out$posterior_sampler <- sampler
     if ("data" %in% output) out$data <- data.frame(x = x, s = em$s)
     return(structure(out, class = c("list", "ebnm")))
   }
@@ -492,12 +539,14 @@ ebnm_binary_markov <- function(x,
       data = data.frame(x = x, s = em$s),
       posterior = data.frame(
         mean = prob_one,
+        sd = sqrt(prob_one * (1 - prob_one)),
         var = prob_one * (1 - prob_one),
         second_moment = prob_one,
+        lfsr = 1 - prob_one,
         prob_zero = 1 - prob_one,
         prob_one = prob_one
       ),
-      posterior_transitions = .binary_markov_pair_probabilities(em, P, fwd$alpha, beta, fwd$scale),
+      posterior_transitions = transitions(),
       fitted_g = fitted_g,
       initial_probability = c(intron = 1 - fit_pi1, exon = fit_pi1),
       transition_matrix = `dimnames<-`(P, list(from = c("0", "1"), to = c("0", "1"))),
@@ -506,7 +555,7 @@ ebnm_binary_markov <- function(x,
       log_likelihood_semantics = paste0("exact_binary_markov_", family,
                                         if (n_estimated > 0L) "_eb" else "_fixed"),
       viterbi_path = .binary_markov_viterbi_general(em$log_emission, P, init),
-      posterior_sampler = .binary_markov_ffbs_sampler(fwd$alpha, P),
+      posterior_sampler = sampler,
       profile_optimization = profile,
       prior_family = paste0("binary_markov_", family)
     ),

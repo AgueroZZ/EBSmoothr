@@ -104,3 +104,22 @@ test_that("exact L-GP learned-noise optimizer recovers scale, beta, and noise SD
   expect_equal(as.numeric(fit$log_likelihood), as.numeric(fit_exact_at_s$log_likelihood), tolerance = 1e-5)
   expect_lt(sqrt(mean((fit$posterior$mean - f_true)^2)), 0.12)
 })
+
+test_that("LGP_setup builds matching basis and precision when the locations straddle 0", {
+  set.seed(1)
+  t <- seq(-1, 1, length.out = 20)
+  x <- 2 + sin(3 * t) + rnorm(20, sd = 0.2)
+  st <- LGP_setup(t)                      # 0 is not one of the 30 equally spaced knots
+  expect_equal(ncol(st$B), nrow(st$P))
+  expect_equal(st$logPdet, sum(log(diag(as.matrix(st$P)))))
+  fit <- ebnm_LGP_generator(st)(x, rep(0.2, 20))
+  expect_true(is.finite(as.numeric(fit$log_likelihood)))
+  ## Same as a shifted grid that does not straddle 0 only through the basis; the
+  ## widths are those of the intervals behind the columns of B.
+  w <- local_interval_widths_helper(seq(-1, 1, length.out = 30))
+  expect_equal(length(w), ncol(st$B))
+  expect_equal(sum(w), 2)
+  expect_error(LGP_setup(0.5), "two distinct")
+  expect_error(LGP_setup(rep(0.5, 3)), "two distinct")
+  expect_error(LGP_setup(t, num_knots = 1), "num_knots")
+})

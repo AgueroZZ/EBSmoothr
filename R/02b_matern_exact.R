@@ -62,19 +62,38 @@
   Q_post_factor <- .factorize_spd(Q_post)
 
   solve_post <- function(rhs) as.numeric(.solve_spd_factor(Q_post_factor, rhs))
-  c_x <- data_stats$c_x
-  c_u <- data_stats$c_u
 
-  quad_x <- data_stats$sxx - sum(c_x * solve_post(c_x))
-  quad_u <- data_stats$suu - sum(c_u * solve_post(c_u))
-  cross_ux <- data_stats$sxu - sum(c_u * solve_post(c_x))
-
-  if (!is.finite(quad_u) || quad_u <= 0) {
-    stop("The generalized intercept precision is not positive.")
+  ## Quadratic forms v' Sigma^-1 v of Sigma = D + A Q^-1 A' in residual form:
+  ## with w = Q_post^-1 A' W v and r = v - A w, v' Sigma^-1 v = r' W r + w' Q w,
+  ## a sum of non-negative terms. (The difference v' W v - c' Q_post^-1 c
+  ## cancels catastrophically for tiny s or large offsets.) x is centred at its
+  ## weighted mean first, so the intercept enters only through moderate terms.
+  x <- as.numeric(x)
+  w_prec <- 1 / as.numeric(s)^2
+  x_bar <- sum(w_prec * x) / sum(w_prec)
+  x_c <- x - x_bar
+  resid_form <- function(v, c_v) {
+    w <- solve_post(c_v)
+    list(w = w, r = v - as.numeric(A %*% w), Qw = as.numeric(Q %*% w))
   }
+  rx <- resid_form(x_c, as.numeric(Matrix::crossprod(A, w_prec * x_c)))
+  ru <- resid_form(rep(1, length(x)), data_stats$c_u)
+  quad_xc <- sum(w_prec * rx$r^2) + sum(rx$w * rx$Qw)
+  quad_u <- sum(w_prec * ru$r^2) + sum(ru$w * ru$Qw)
+  cross_uxc <- sum(w_prec * ru$r * rx$r) + sum(ru$w * rx$Qw)
 
-  beta_profile_hat <- cross_ux / quad_u
-  quad_profile <- quad_x - cross_ux^2 / quad_u
+  ## Profiled (empirical Bayes) intercept: beta_hat = x_bar + delta_hat, and
+  ## the profile quadratic form of x - beta_hat, again in residual form.
+  if (is.finite(quad_u) && quad_u > 0) {
+    delta_hat <- cross_uxc / quad_u
+    r_e <- rx$r - delta_hat * ru$r
+    w_e <- rx$w - delta_hat * ru$w
+    quad_profile <- sum(w_prec * r_e^2) + sum(w_e * (rx$Qw - delta_hat * ru$Qw))
+    beta_profile_hat <- x_bar + delta_hat
+  } else {
+    quad_profile <- NA_real_
+    beta_profile_hat <- NA_real_
+  }
   logdet_Sigma <- data_stats$logdet_D - Q_factor$logdet + Q_post_factor$logdet
 
   list(
@@ -87,9 +106,13 @@
     Q_post = Q_post,
     Q_post_factor = Q_post_factor,
     logdet_Sigma = as.numeric(logdet_Sigma),
-    quad_x = as.numeric(quad_x),
+    x_bar = as.numeric(x_bar),
+    quad_xc = as.numeric(quad_xc),
     quad_u = as.numeric(quad_u),
-    cross_ux = as.numeric(cross_ux),
+    cross_uxc = as.numeric(cross_uxc),
+    resid_x = rx,
+    resid_u = ru,
+    w_prec = w_prec,
     beta_profile_hat = as.numeric(beta_profile_hat),
     quad_profile = as.numeric(quad_profile),
     theta_log_range = as.numeric(log_range),
@@ -99,11 +122,21 @@
 
 .exact_matern_loglik_fixed_beta <- function(stats, beta0, n_obs) {
   beta0 <- .check_single_numeric(beta0, "beta0")
-  quad_fixed <- stats$quad_x - 2 * beta0 * stats$cross_ux + beta0^2 * stats$quad_u
+  ## (x - beta0)' Sigma^-1 (x - beta0) in residual form, with x - beta0 =
+  ## x_c - delta * 1 for delta = beta0 - x_bar.
+  delta <- beta0 - stats$x_bar
+  rx <- stats$resid_x
+  ru <- stats$resid_u
+  r_e <- rx$r - delta * ru$r
+  w_e <- rx$w - delta * ru$w
+  quad_fixed <- sum(stats$w_prec * r_e^2) + sum(w_e * (rx$Qw - delta * ru$Qw))
   as.numeric(-0.5 * (n_obs * log(2 * pi) + stats$logdet_Sigma + quad_fixed))
 }
 
 .exact_matern_loglik_profile_beta <- function(stats, n_obs) {
+  if (!is.finite(stats$quad_u) || stats$quad_u <= 0) {
+    stop("The generalized intercept precision is not positive.")
+  }
   as.numeric(-0.5 * (n_obs * log(2 * pi) + stats$logdet_Sigma + stats$quad_profile))
 }
 

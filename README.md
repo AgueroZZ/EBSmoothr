@@ -17,7 +17,7 @@ pak::pak("AgueroZZ/EBSmoothr")
 To install a specific release tag:
 
 ```r
-pak::pak("AgueroZZ/EBSmoothr@v0.6.2")
+pak::pak("AgueroZZ/EBSmoothr@v0.6.3")
 ```
 
 ## Continuous smoothers
@@ -56,7 +56,7 @@ pak::pak("AgueroZZ/EBSmoothr@v0.6.2")
 - `ebnm_bspline_nn()` / `ebnm_bspline_nn_generator()` fit smooth non-negative
   B-spline curves via `veb_reg(x, s, Phi = bspline_basis(t, df))`.
 - `ebnm_bspline_unimodal_ms()` / `ebnm_bspline_unimodal_ms_generator()` fit
-  smooth, non-negative, strictly unimodal B-spline curves via multiscale
+  smooth, non-negative, unimodal B-spline curves via multiscale
   step-cone dictionaries (`unimodal_step_matrix()`) and `veb_reg()`.
 
 ## Development

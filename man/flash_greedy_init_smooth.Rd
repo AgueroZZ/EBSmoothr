@@ -97,7 +97,9 @@ quantiles of the distinct values of \code{x}, so the basis does not depend on th
 order of \code{x} or on how often a value is repeated.
 \item \code{"linear"}: intercept and slope, i.e. the best starting curve \eqn{a + b x}.
 \item \code{"constant"}: \eqn{\ell = 1}. This is solved in closed form: \eqn{f_j} is the
-mean of the observed residuals of column \eqn{j}. \code{nstarts}, \code{maxiter}, \code{tol} and
+mean of the observed residuals of column \eqn{j}. With \code{sign_constraints} on
+\eqn{f} only, both \eqn{\ell = 1} and \eqn{\ell = -1} are tried (as for the other
+bases) and the one with the smaller RSS is kept. \code{nstarts}, \code{maxiter}, \code{tol} and
 \code{seed} are not used.
 \item \code{"wavelet"}: not a fixed basis. It first runs the alternating least squares below
 with \eqn{\ell} unrestricted (flashier's default algorithm, with \code{nstarts},
