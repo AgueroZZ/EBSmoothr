@@ -1056,75 +1056,144 @@
       }
     }
 
-    estep_pe <- function(mu_v, pi0_v, tau_v, ord_j = seq_len(k)) {
-      r_g <- b_act - as.vector(G_act %*% mu_v)
-      va_v <- numeric(k); q0_v <- numeric(k); zl_v <- numeric(k); nkl_v <- numeric(k)
-      h1_v <- numeric(k); v1_v <- numeric(k)
-      for (j in ord_j) {
-        mu_old <- mu_v[j]; z_j <- mu_old + r_g[j] / a_act[j]; s_j <- s_tilde[j]
-        cmp <- .expmix_components(z_j, s_j, mode = 0, scale = tau_v)
-        lw0 <- if (pi0_v > 0) log(pi0_v) + cmp$ll[1L, 1L] else -Inf
-        lw1 <- if (pi0_v < 1) log1p(-pi0_v) + cmp$ll[1L, 2L] else -Inf
-        mx <- max(lw0, lw1); logm <- mx + log(exp(lw0 - mx) + exp(lw1 - mx))
-        p1 <- exp(lw1 - logm); q0 <- 1 - p1
-        h1 <- cmp$h[1L, 1L]; v1 <- cmp$v[1L, 1L]
-        pm_j <- p1 * s_j * h1
-        ## Cancellation-free total variance: s_j^2 * (p1 * v1 + p1 * q0 * h1^2)
-        pv_j <- (s_j^2) * p1 * (v1 + q0 * (h1^2))
-        nkl_v[j] <- logm + 0.5 * (log(2 * pi * s_j^2) + ((z_j - pm_j)^2 + pv_j) / (s_j^2))
-        if (pm_j != mu_old) {
-          r_g <- r_g - G_act[, j] * (pm_j - mu_old)
-          mu_v[j] <- pm_j
-        }
-        va_v[j] <- pv_j; q0_v[j] <- q0; zl_v[j] <- z_j; h1_v[j] <- h1; v1_v[j] <- v1
-      }
-      fit_obs <- as.vector(Phi_obs_act %*% mu_v)
-      bnd <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
-      list(mu = mu_v, va = va_v, q0 = q0_v, zl = zl_v, h1 = h1_v, v1 = v1_v,
-           neg_kl = nkl_v, bound = bnd)
-    }
+    log_sqrt_2pi <- 0.5 * log(2 * pi)
+    log_s_tilde <- log(s_tilde)
+    s_tilde2 <- s_tilde^2
+    G_cols <- lapply(seq_len(k), function(j) G_act[, j])
+    fwd_seq <- seq_len(k)
+    rev_seq <- rev(fwd_seq)
 
     mu_act <- mu0
-    trace <- numeric(0)
+    r_g <- b_act - as.vector(G_act %*% mu_act)
+    va_v <- numeric(k); q0_v <- numeric(k); zl_v <- numeric(k); nkl_v <- numeric(k)
+    h1_v <- numeric(k); v1_v <- numeric(k)
+    trace <- numeric(eff_maxiter)
+    n_tr <- 0L
     g_changed <- FALSE
-    st <- NULL
+    bound <- -Inf
 
     for (it in seq_len(eff_maxiter)) {
       mu_prev <- mu_act
-      ord_j <- if (it %% 2L == 1L) seq_len(k) else rev(seq_len(k))
-      st <- estep_pe(mu_act, pi0, tau, ord_j)
-      mu_act <- st$mu
-      bound <- st$bound
+      ord_j <- if (it %% 2L == 1L) fwd_seq else rev_seq
+      log_pi0 <- if (pi0 > 0) log(pi0) else -Inf
+      log_1mp <- if (pi0 < 1) log1p(-pi0) else -Inf
+      log_tau <- log(tau)
+      inv_tau <- 1 / tau
+      for (j in ord_j) {
+        mu_old <- mu_act[j]; z_j <- mu_old + r_g[j] / a_act[j]
+        s_j <- s_tilde[j]; s_j2 <- s_tilde2[j]; log_sj <- log_s_tilde[j]
+        z_std <- z_j / s_j
+        base_ll <- -log_sqrt_2pi - 0.5 * z_std * z_std
+        r_val <- s_j * inv_tau
+        tt <- r_val - z_std
+        if (tt < 5) {
+          lp <- stats::pnorm(tt, lower.tail = FALSE, log.p = TRUE)
+          lr <- lp + log_sqrt_2pi + 0.5 * tt * tt
+          lam <- exp(-lr)
+          h1 <- lam - tt
+          v1 <- 1 - lam * h1
+          if (v1 < 0) v1 <- 0
+          ll_exp <- 0.5 * (r_val - 2 * z_std) * r_val + lp - log_tau
+        } else {
+          cf <- 0
+          for (kk in 30L:2L) cf <- kk / (tt + cf)
+          h1 <- 1 / (tt + cf)
+          v1 <- h1 * (cf - h1)
+          if (v1 < 0) v1 <- 0
+          ll_exp <- base_ll - log(tt + h1) - log_tau
+        }
+        lw0 <- log_pi0 + base_ll - log_sj
+        lw1 <- log_1mp + ll_exp
+        mx <- if (lw0 >= lw1) lw0 else lw1
+        logm <- mx + log(exp(lw0 - mx) + exp(lw1 - mx))
+        p1 <- exp(lw1 - logm); q0 <- 1 - p1
+        pm_j <- p1 * s_j * h1
+        ## Cancellation-free total variance: s_j^2 * (p1 * v1 + p1 * q0 * h1^2)
+        pv_j <- s_j2 * p1 * (v1 + q0 * (h1 * h1))
+        nkl_v[j] <- logm + log_sqrt_2pi + log_sj + 0.5 * ((z_j - pm_j)^2 + pv_j) / s_j2
+        if (pm_j != mu_old) {
+          r_g <- r_g - G_cols[[j]] * (pm_j - mu_old)
+          mu_act[j] <- pm_j
+        }
+        va_v[j] <- pv_j; q0_v[j] <- q0; zl_v[j] <- z_j; h1_v[j] <- h1; v1_v[j] <- v1
+      }
+      ## Refresh r_g periodically to avoid drift and evaluate exact data term
+      r_g <- b_act - as.vector(G_act %*% mu_act)
+      fit_obs <- as.vector(Phi_obs_act %*% mu_act)
+      bound <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
       g_changed <- FALSE
       if (!fix_g) {
         pi0_old <- pi0; tau_old <- tau
-        pi0 <- min(max(mean(st$q0), 1e-8), 1 - 1e-8)
-        s1 <- sum(1 - st$q0)
+        pi0 <- min(max(mean(q0_v), 1e-8), 1 - 1e-8)
+        s1 <- sum(1 - q0_v)
         if (!scale_fixed && s1 > 1e-12) {
           tau <- max(sum(mu_act) / s1, tau_min)
         }
         g_changed <- (pi0 != pi0_old) || (tau != tau_old)
         if (g_changed) {
-          adj <- st$q0 * log(pi0 / pi0_old) +
-            (1 - st$q0) * log((1 - pi0) / (1 - pi0_old)) -
-            (1 - st$q0) * log(tau / tau_old) - mu_act * (1 / tau - 1 / tau_old)
+          adj <- q0_v * log(pi0 / pi0_old) +
+            (1 - q0_v) * log((1 - pi0) / (1 - pi0_old)) -
+            (1 - q0_v) * log(tau / tau_old) - mu_act * (1 / tau - 1 / tau_old)
           bound <- bound + sum(adj)
         }
       }
-      trace <- c(trace, bound)
+      n_tr <- it
+      trace[it] <- bound
       if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
           max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) {
         conv <- TRUE
         break
       }
     }
+    trace <- trace[seq_len(n_tr)]
 
     if (!fix_g && g_changed) {
-      st <- estep_pe(mu_act, pi0, tau, seq_len(k))
-      mu_act <- st$mu
-      bound <- st$bound
+      log_pi0 <- if (pi0 > 0) log(pi0) else -Inf
+      log_1mp <- if (pi0 < 1) log1p(-pi0) else -Inf
+      log_tau <- log(tau)
+      inv_tau <- 1 / tau
+      for (j in fwd_seq) {
+        mu_old <- mu_act[j]; z_j <- mu_old + r_g[j] / a_act[j]
+        s_j <- s_tilde[j]; s_j2 <- s_tilde2[j]; log_sj <- log_s_tilde[j]
+        z_std <- z_j / s_j
+        base_ll <- -log_sqrt_2pi - 0.5 * z_std * z_std
+        r_val <- s_j * inv_tau
+        tt <- r_val - z_std
+        if (tt < 5) {
+          lp <- stats::pnorm(tt, lower.tail = FALSE, log.p = TRUE)
+          lr <- lp + log_sqrt_2pi + 0.5 * tt * tt
+          lam <- exp(-lr)
+          h1 <- lam - tt
+          v1 <- 1 - lam * h1
+          if (v1 < 0) v1 <- 0
+          ll_exp <- 0.5 * (r_val - 2 * z_std) * r_val + lp - log_tau
+        } else {
+          cf <- 0
+          for (kk in 30L:2L) cf <- kk / (tt + cf)
+          h1 <- 1 / (tt + cf)
+          v1 <- h1 * (cf - h1)
+          if (v1 < 0) v1 <- 0
+          ll_exp <- base_ll - log(tt + h1) - log_tau
+        }
+        lw0 <- log_pi0 + base_ll - log_sj
+        lw1 <- log_1mp + ll_exp
+        mx <- if (lw0 >= lw1) lw0 else lw1
+        logm <- mx + log(exp(lw0 - mx) + exp(lw1 - mx))
+        p1 <- exp(lw1 - logm); q0 <- 1 - p1
+        pm_j <- p1 * s_j * h1
+        pv_j <- s_j2 * p1 * (v1 + q0 * (h1 * h1))
+        nkl_v[j] <- logm + log_sqrt_2pi + log_sj + 0.5 * ((z_j - pm_j)^2 + pv_j) / s_j2
+        if (pm_j != mu_old) {
+          r_g <- r_g - G_cols[[j]] * (pm_j - mu_old)
+          mu_act[j] <- pm_j
+        }
+        va_v[j] <- pv_j; q0_v[j] <- q0; zl_v[j] <- z_j; h1_v[j] <- h1; v1_v[j] <- v1
+      }
+      fit_obs <- as.vector(Phi_obs_act %*% mu_act)
+      bound <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
       trace[length(trace)] <- bound
     }
+    st <- list(va = va_v, q0 = q0_v, zl = zl_v, h1 = h1_v, v1 = v1_v)
 
     if (!fix_g && ll_mode >= bound) {
       g_out <- .expmix_g(c(1, 0), tau, mode)

@@ -1,13 +1,15 @@
 ## Shape-Constrained B-Spline Structured-EBNM Solvers Built on `veb_reg()`.
 ##
 ## 1. `bspline_basis()`: evenly spaced B-spline basis matrix B(t).
-## 2. `unimodal_step_matrix()`: dyadic multiscale step matrix T_{m0}^{ms}
-##    spanning part of the unimodal B-spline cone around split knot m0.
+## 2. `unimodal_step_matrix()`: cumulative step matrix around split knot m0
+##    (`offsets = 0:(M - 1)` gives the full M x M unimodal cone bijection T_{m0}).
 ## 3. `ebnm_bspline_nn()` / `ebnm_bspline_nn_generator()`:
 ##    one-line call to `veb_reg(x, s, Phi = B, prior_family = "point_exponential")`.
-## 4. `ebnm_bspline_unimodal_ms()` / `ebnm_bspline_unimodal_ms_generator()`:
-##    evaluates `veb_reg(x, s, Phi = B %*% T_{m0}^{ms})` across m0 = 1..M under
-##    uniform mode prior p(m0) = 1 / M.
+## 4. `ebnm_bspline_unimodal()` / `ebnm_bspline_unimodal_generator()`:
+##    evaluates `veb_reg(x, s, Phi = B %*% T_{m0})` across m0 = 1..M on the full
+##    unimodal step cone, selecting m0 by empirical Bayes (`mode_prior = "eb"`).
+## 5. `ebnm_bspline_unimodal_ms()` / `ebnm_bspline_unimodal_ms_generator()`:
+##    dyadic multiscale subset variant under `mode_prior = "uniform"`.
 
 ## The B-spline solvers fit non-negative curves: non-negative coefficient
 ## priors with mode 0 only.
@@ -188,10 +190,16 @@ ebnm_bspline_nn_generator <- function(t,
 }
 
 .fit_bspline_unimodal_from_bases <- function(x, s, Phi_list, prior_family,
-                                             g_init, fix_g, output, ...) {
+                                             g_init, fix_g, output,
+                                             mode_prior = "eb",
+                                             warm_start = TRUE,
+                                             mc.cores = 1L, ...) {
   if (is.null(output)) output <- ebnm::ebnm_output_default()
   T_n <- nrow(Phi_list[[1L]]); M <- length(Phi_list)
-  log_p_m0 <- -log(M)
+  mode_prior <- match.arg(mode_prior, c("eb", "uniform"))
+  log_p_m0 <- if (identical(mode_prior, "uniform")) -log(M) else 0
+  mc.cores <- as.integer(mc.cores)
+  if (is.na(mc.cores) || mc.cores < 1L) stop("`mc.cores` must be a positive integer.", call. = FALSE)
 
   if (!is.logical(fix_g) || length(fix_g) != 1L || is.na(fix_g)) {
     stop("`fix_g` must be TRUE or FALSE.", call. = FALSE)
@@ -215,7 +223,7 @@ ebnm_bspline_nn_generator <- function(t,
     }
     if ("fitted_g" %in% output) {
       ret$fitted_g <- structure(
-        list(is_null = TRUE, m0 = NA_integer_, M = M, g_alpha = g_inner),
+        list(is_null = TRUE, m0 = NA_integer_, M = M, mode_prior = mode_prior, g_alpha = g_inner),
         class = "bspline_unimodal_prior"
       )
     }
@@ -261,42 +269,47 @@ ebnm_bspline_nn_generator <- function(t,
     if (!is.numeric(m0) || length(m0) != 1L || m0 != round(m0) || m0 < 1 || m0 > M) {
       stop("`g_init$m0` must be an integer in 1:", M, ".", call. = FALSE)
     }
+    mp_fix <- if (!is.null(g_init$mode_prior)) g_init$mode_prior else mode_prior
+    lp_fix <- if (identical(mp_fix, "uniform")) -log(M) else 0
     fit <- veb_reg(x = x, s = s, Phi = Phi_list[[m0]],
                    prior_family = prior_family, g_init = g_init$g_alpha,
                    fix_g = TRUE, output = output, ...)
     if ("fitted_g" %in% output) fit$fitted_g <- g_init
     if ("log_likelihood" %in% output) {
       fit$log_likelihood <- structure(
-        as.numeric(fit$log_likelihood) + log_p_m0,
+        as.numeric(fit$log_likelihood) + lp_fix,
         class = "logLik", nobs = attr(fit$log_likelihood, "nobs")
       )
     }
-    fit$diagnostics$elbo_trace <- fit$diagnostics$elbo_trace + log_p_m0
+    fit$diagnostics$elbo_trace <- fit$diagnostics$elbo_trace + lp_fix
     class(fit) <- c("ebnm", "list")
     return(fit)
   }
 
-  ## Warm start (fix_g = FALSE): the step-increment prior `g_alpha` of a
-  ## previous fit (e.g. flashier's backfit passes the previous fitted_g), or an
-  ## increment prior given directly; it starts every candidate mode's fit.
+  ## Warm start (fix_g = FALSE): when `warm_start = TRUE`, the step-increment
+  ## prior `g_alpha` of a previous fit starts every candidate mode's fit.
   g_alpha_init <- NULL
   if (!is.null(g_init)) {
-    if (inherits(g_init, "bspline_unimodal_prior")) {
-      g_alpha_init <- g_init$g_alpha
-    } else if (inherits(g_init, "gammamix")) {
-      g_alpha_init <- g_init
-    } else {
+    if (!inherits(g_init, "bspline_unimodal_prior") && !inherits(g_init, "gammamix")) {
       stop("`g_init` must be NULL, a \"bspline_unimodal_prior\", or a step-increment ",
            "prior of class \"gammamix\".", call. = FALSE)
+    }
+    if (isTRUE(warm_start)) {
+      g_alpha_init <- if (inherits(g_init, "bspline_unimodal_prior")) g_init$g_alpha else g_init
     }
   }
 
   ## Scan all M candidate modes using the shared `veb_reg()` engine
   req_scan <- unique(c(output, "fitted_g", "log_likelihood"))
-  fits <- lapply(seq_len(M), function(m0) {
+  scan_one <- function(m0) {
     veb_reg(x = x, s = s, Phi = Phi_list[[m0]], prior_family = prior_family,
             g_init = g_alpha_init, output = req_scan, ...)
-  })
+  }
+  fits <- if (mc.cores > 1L && .Platform$OS.type == "unix") {
+    parallel::mclapply(seq_len(M), scan_one, mc.cores = mc.cores)
+  } else {
+    lapply(seq_len(M), scan_one)
+  }
   mode_elbos <- vapply(fits, function(f) as.numeric(f$log_likelihood), numeric(1)) + log_p_m0
   best_m0 <- which.max(mode_elbos)
   ll_zero <- fits[[1L]]$diagnostics$ll_zero
@@ -308,7 +321,7 @@ ebnm_bspline_nn_generator <- function(t,
 
   best <- fits[[best_m0]]
   g_uni <- structure(
-    list(is_null = FALSE, m0 = best_m0, M = M, g_alpha = best$fitted_g,
+    list(is_null = FALSE, m0 = best_m0, M = M, mode_prior = mode_prior, g_alpha = best$fitted_g,
          pi0 = if (!is.null(best$fitted_g$pi)) best$fitted_g$pi[1L] else NA_real_,
          scale = if (!is.null(best$fitted_g$scale) && length(best$fitted_g$scale) >= 2L) best$fitted_g$scale[2L] else NA_real_),
     class = "bspline_unimodal_prior"
@@ -333,6 +346,117 @@ ebnm_bspline_nn_generator <- function(t,
     n_iter = best$diagnostics$n_iter
   )
   structure(ret, class = c("ebnm", "list"))
+}
+
+#' Unimodal non-negative B-spline structured-EBNM solver (`bspline_unimodal`)
+#'
+#' @description
+#' Fits a smooth, non-negative, **unimodal** curve
+#' \eqn{\ell(t) = (B T_{m_0} \alpha)(t)} (\eqn{\alpha_j \ge 0}) using the full
+#' \eqn{M \times M} cumulative step dictionary \eqn{T_{m_0}} (`offsets = 0:(M - 1)`),
+#' which forms an exact bijection with the unimodal non-negative B-spline cone
+#' \eqn{0 \le \theta_1 \le \dots \le \theta_{m_0}},
+#' \eqn{\theta_{m_0+1} \ge \dots \ge \theta_M \ge 0}. Each candidate split
+#' \eqn{m_0 \in \{1, \dots, M\}} is fitted modularly via [veb_reg()]; by default
+#' (`mode_prior = "eb"`), \eqn{\hat{m}_0 = \arg\max_{m_0}\mathcal{F}_{\mathrm{VEB}}(\Phi_{m_0})}
+#' is selected by empirical Bayes and compared against the exact zero curve
+#' \eqn{\ell \equiv 0}. `ebnm_bspline_unimodal_generator()` precomputes the
+#' \eqn{M} step-spline dictionaries and returns a `flashier`-compatible
+#' `ebnm_fn` closure.
+#'
+#' @inheritParams ebnm_bspline_nn
+#' @param mode_prior Mode treatment across \eqn{m_0 \in \{1, \dots, M\}}:
+#'   `"eb"` (default, pure empirical Bayes over \eqn{m_0} with zero mode penalty)
+#'   or `"uniform"` (adds \eqn{-\log M} corresponding to a uniform discrete
+#'   prior \eqn{p(m_0) = 1 / M}).
+#' @param g_init Optional prior: a `"bspline_unimodal_prior"` (the `fitted_g`
+#'   of a previous fit), or with `fix_g = FALSE` also a step-increment prior
+#'   (`"gammamix"`, with shift 0). With `fix_g = TRUE` the prior, including its
+#'   mode split `m0`, is held fixed.
+#' @param warm_start Logical (default `FALSE` for `ebnm_bspline_unimodal()`):
+#'   when `fix_g = FALSE` and `g_init` is supplied, whether to pass `g_init`'s
+#'   step-increment prior `g_alpha` as the starting prior to all \eqn{M}
+#'   candidate modes. Keeping `warm_start = FALSE` makes each mode scan
+#'   stateless across different candidate cones \eqn{\Phi_{m_0}}.
+#' @param mc.cores Positive integer number of worker processes used via
+#'   `parallel::mclapply()` across candidate modes on Unix (default `1L`).
+#'
+#' @return `ebnm_bspline_unimodal()` returns an `"ebnm"` object whose `fitted_g`
+#'   has class `"bspline_unimodal_prior"` (recording `m0`, `M`, `mode_prior`,
+#'   and `g_alpha`), and whose `coef` holds the posterior moments of the step
+#'   increments \eqn{\alpha} of the selected split (absent when the fit is the
+#'   zero curve); `ebnm_bspline_unimodal_generator()` returns a
+#'   `flashier`-compatible closure.
+#'
+#' @examples
+#' set.seed(1)
+#' t_grid <- seq(0, 1, length.out = 120)
+#' truth <- 2.5 * exp(-((t_grid - 0.35) / 0.12)^2)
+#' x <- truth + rnorm(120, sd = 0.25)
+#' fit <- ebnm_bspline_unimodal(x, s = 0.25, t = t_grid, df = 24)
+#' fit$fitted_g$m0
+#'
+#' @export
+ebnm_bspline_unimodal <- function(x,
+                                  s = 1,
+                                  t = seq_along(x),
+                                  df = 24L,
+                                  degree = 3L,
+                                  support = range(t),
+                                  mode_prior = c("eb", "uniform"),
+                                  prior_family = "point_exponential",
+                                  g_init = NULL,
+                                  fix_g = FALSE,
+                                  output = ebnm::ebnm_output_default(),
+                                  warm_start = FALSE,
+                                  mc.cores = 1L,
+                                  ...) {
+  mode_prior <- match.arg(mode_prior)
+  .bspline_check_family(prior_family, list(...))
+  B <- bspline_basis(t = t, df = df, degree = degree, support = support)
+  M <- ncol(B)
+  full_off <- 0L:(M - 1L)
+  Phi_list <- lapply(seq_len(M), function(m0) B %*% unimodal_step_matrix(M, m0, full_off))
+  .fit_bspline_unimodal_from_bases(
+    x = x, s = s, Phi_list = Phi_list, prior_family = prior_family,
+    g_init = g_init, fix_g = fix_g, output = output,
+    mode_prior = mode_prior, warm_start = warm_start, mc.cores = mc.cores, ...
+  )
+}
+
+#' @rdname ebnm_bspline_unimodal
+#' @export
+ebnm_bspline_unimodal_generator <- function(t,
+                                            df = 24L,
+                                            degree = 3L,
+                                            support = range(t),
+                                            mode_prior = c("eb", "uniform"),
+                                            prior_family = "point_exponential",
+                                            warm_start = FALSE,
+                                            mc.cores = 1L,
+                                            ...) {
+  mode_prior <- match.arg(mode_prior)
+  .bspline_check_family(prior_family, list(...))
+  B <- bspline_basis(t = t, df = df, degree = degree, support = support)
+  T_n <- nrow(B); M <- ncol(B)
+  full_off <- 0L:(M - 1L)
+  Phi_list <- lapply(seq_len(M), function(m0) B %*% unimodal_step_matrix(M, m0, full_off))
+  force(prior_family); force(mode_prior); force(warm_start); force(mc.cores)
+  dots <- list(...)
+
+  function(x, s = 1, g_init = NULL, fix_g = FALSE, output = ebnm::ebnm_output_default()) {
+    if (length(x) != T_n) {
+      ## flashier's sign probe: the curves are non-negative.
+      probe <- .veb_sign_probe(x, s, output, nonneg = TRUE)
+      if (!is.null(probe)) return(probe)
+      stop("`length(x)` (", length(x), ") must equal `length(t)` (", T_n, ").", call. = FALSE)
+    }
+    do.call(.fit_bspline_unimodal_from_bases, c(list(
+      x = x, s = s, Phi_list = Phi_list, prior_family = prior_family,
+      g_init = g_init, fix_g = fix_g, output = output,
+      mode_prior = mode_prior, warm_start = warm_start, mc.cores = mc.cores
+    ), dots))
+  }
 }
 
 #' Multiscale unimodal non-negative B-spline structured-EBNM solver (`bspline_unimodal_ms`)
@@ -399,7 +523,8 @@ ebnm_bspline_unimodal_ms <- function(x,
   Phi_list <- lapply(seq_len(M), function(m0) B %*% unimodal_step_matrix(M, m0, offsets))
   .fit_bspline_unimodal_from_bases(
     x = x, s = s, Phi_list = Phi_list, prior_family = prior_family,
-    g_init = g_init, fix_g = fix_g, output = output, ...
+    g_init = g_init, fix_g = fix_g, output = output,
+    mode_prior = "uniform", ...
   )
 }
 
@@ -428,7 +553,7 @@ ebnm_bspline_unimodal_ms_generator <- function(t,
     }
     do.call(.fit_bspline_unimodal_from_bases, c(list(
       x = x, s = s, Phi_list = Phi_list, prior_family = prior_family,
-      g_init = g_init, fix_g = fix_g, output = output
+      g_init = g_init, fix_g = fix_g, output = output, mode_prior = "uniform"
     ), dots))
   }
 }

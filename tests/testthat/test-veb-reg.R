@@ -661,3 +661,70 @@ test_that("fixed scales, grid-less g_init and B-spline prior shifts behave as do
   expect_error(ebnm_bspline_unimodal_ms(rep(1, 40), 0.3, t = tg, df = 8, g_init = g_sd1),
                "gammamix")
 })
+
+test_that("ebnm_bspline_unimodal() spans the full unimodal cone, enforces KL <= 0, and works in flashier", {
+  set.seed(121)
+  t_grid <- seq(0, 1, length.out = 140)
+  ## Long monotone ramp that multiscale offsets = c(0,1,2,4,8) would plateau on
+  truth_ramp <- 2.4 * t_grid^2
+  x_ramp <- truth_ramp + rnorm(140, 0, 0.22)
+
+  fit_full <- ebnm_bspline_unimodal(x_ramp, s = 0.22, t = t_grid, df = 16,
+                                    maxiter = 600L, tol = 1e-9,
+                                    output = ebnm::ebnm_output_all())
+  fit_ms   <- ebnm_bspline_unimodal_ms(x_ramp, s = 0.22, t = t_grid, df = 16)
+
+  expect_true(all(fit_full$posterior$mean >= 0))
+  expect_equal(count_strict_peaks(fit_full$posterior$mean), 1L)
+  expect_identical(fit_full$fitted_g$mode_prior, "eb")
+  ## Full cone tracks long monotone stretches strictly better than truncated dyadic offsets
+  rmse_full <- sqrt(mean((fit_full$posterior$mean - truth_ramp)^2))
+  rmse_ms   <- sqrt(mean((fit_ms$posterior$mean   - truth_ramp)^2))
+  expect_lt(rmse_full, rmse_ms)
+
+  ## KL <= 0 under pure EB mode selection (`mode_prior = "eb"`, log_p_m0 = 0)
+  kl_full <- as.numeric(fit_full$log_likelihood) -
+    nm_ll_observed(x_ramp, rep(0.22, 140), fit_full$posterior$mean, fit_full$posterior$second_moment)
+  expect_lte(kl_full, 1e-7)
+
+  ## fix_g = TRUE round-trip for both mode_prior = "eb" and mode_prior = "uniform"
+  fix_eb <- ebnm_bspline_unimodal(x_ramp, s = 0.22, t = t_grid, df = 16,
+                                  g_init = fit_full$fitted_g, fix_g = TRUE,
+                                  maxiter = 600L, tol = 1e-9)
+  expect_equal(fix_eb$posterior$mean, fit_full$posterior$mean, tolerance = 1e-4)
+  expect_equal(as.numeric(fix_eb$log_likelihood), as.numeric(fit_full$log_likelihood), tolerance = 1e-4)
+
+  fit_unif <- ebnm_bspline_unimodal(x_ramp, s = 0.22, t = t_grid, df = 16,
+                                    mode_prior = "uniform", maxiter = 600L, tol = 1e-9)
+  expect_identical(fit_unif$fitted_g$mode_prior, "uniform")
+  expect_equal(as.numeric(fit_full$log_likelihood) - as.numeric(fit_unif$log_likelihood),
+               log(16), tolerance = 1e-6)
+  fix_unif <- ebnm_bspline_unimodal(x_ramp, s = 0.22, t = t_grid, df = 16,
+                                    g_init = fit_unif$fitted_g, fix_g = TRUE,
+                                    maxiter = 600L, tol = 1e-9)
+  expect_equal(as.numeric(fix_unif$log_likelihood), as.numeric(fit_unif$log_likelihood), tolerance = 1e-4)
+
+  ## Sign probe and flashier integration
+  gen_u <- ebnm_bspline_unimodal_generator(t_grid, df = 14)
+  p <- gen_u(c(-10, 0, 10), 1, g_init = NULL, fix_g = FALSE,
+             output = c("posterior_mean", "posterior_second_moment", "fitted_g", "log_likelihood"))
+  expect_true(all(p$posterior$mean >= 0))
+
+  if (requireNamespace("flashier", quietly = TRUE)) {
+    set.seed(122)
+    l1 <- 2.2 * exp(-((t_grid - 0.28) / 0.10)^2)
+    l2 <- 2.0 * exp(-((t_grid - 0.72) / 0.11)^2)
+    Y <- tcrossprod(cbind(l1, l2), matrix(0.2 + rexp(35 * 2, 1), 35, 2)) +
+      matrix(rnorm(140 * 35, 0, 0.35), 140, 35)
+    init_fn <- function(fl) flash_greedy_init_smooth(fl, x = t_grid, sign_constraints = c(1, 1))
+    fl <- flashier::flash_init(Y, var_type = 0) |>
+      flashier::flash_greedy(Kmax = 3, ebnm_fn = list(gen_u, ebnm_scale_exponential),
+                             init_fn = init_fn, verbose = 0) |>
+      flashier::flash_backfit(maxiter = 60, extrapolate = FALSE, verbose = 0) |>
+      flashier::flash_nullcheck(remove = TRUE, verbose = 0)
+    expect_gte(fl$n_factors, 2L)
+    expect_true(all(fl$L_pm >= -1e-12))
+    expect_true(all(unlist(fl$flash_fit$KL) <= 1e-5))
+    expect_true(all(apply(fl$L_pm, 2L, count_strict_peaks) == 1L))
+  }
+})

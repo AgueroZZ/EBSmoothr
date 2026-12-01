@@ -1,7 +1,7 @@
 Package: EBSmoothr
 Type: Package
 Title: Empirical Bayes Smoothing with Continuous, Spline, and Markov Priors
-Version: 0.6.3
+Version: 0.6.4
 Authors@R: c(
     person(
       "EBSmoothr", "Developers",
@@ -16,7 +16,8 @@ Description: Provides empirical Bayes smoothers for Gaussian observations
     Markov, scale-mixture-of-exponentials, and B-spline priors. Includes a
     general variational empirical Bayes linear regression engine (`veb_reg()`,
     `veb_reg_generator()`) supporting `ebnm` prior families, together with
-    modular non-negative (`ebnm_bspline_nn()`, `ebnm_bspline_nn_generator()`)
+    modular non-negative (`ebnm_bspline_nn()`, `ebnm_bspline_nn_generator()`),
+    unimodal (`ebnm_bspline_unimodal()`, `ebnm_bspline_unimodal_generator()`),
     and multiscale unimodal (`ebnm_bspline_unimodal_ms()`,
     `ebnm_bspline_unimodal_ms_generator()`) B-spline solvers. Also supplies
     `ebnm_LGP_generator()`, `ebnm_Matern_generator()`, `ebnm_binary_markov()`,
