@@ -5,10 +5,10 @@
 .exact_matern_data_stats <- function(x, s, A) {
   x <- as.numeric(x)
   s <- as.numeric(s)
-  A <- Matrix::Matrix(A, sparse = TRUE)
+  if (!inherits(A, "sparseMatrix")) A <- Matrix::Matrix(A, sparse = TRUE)
   w_prec_diag <- 1 / (s^2)
   AtW <- Matrix::t(A) %*% Matrix::Diagonal(x = w_prec_diag)
-  AtWA <- Matrix::forceSymmetric(Matrix::Matrix(AtW %*% A, sparse = TRUE))
+  AtWA <- Matrix::forceSymmetric(AtW %*% A)
   list(
     AtWA = AtWA,
     c_x = as.numeric(AtW %*% x),
@@ -264,15 +264,31 @@
                                              safe_objective,
                                              eval_objective,
                                              failure_label,
+                                             lower = NULL,
                                              upper = NULL) {
-  bounded <- !is.null(upper) && any(is.finite(upper[names(par0)]), na.rm = TRUE)
+  has_lower <- !is.null(lower) && any(is.finite(lower[names(par0)]), na.rm = TRUE)
+  has_upper <- !is.null(upper) && any(is.finite(upper[names(par0)]), na.rm = TRUE)
+  bounded <- has_lower || has_upper
   if (bounded) {
-    upper <- upper[names(par0)]
-    upper[is.na(upper)] <- Inf
-    names(upper) <- names(par0)
-    clamp <- function(par) pmin(par, upper)
+    lo <- rep(-Inf, length(par0))
+    names(lo) <- names(par0)
+    if (!is.null(lower)) {
+      hit <- intersect(names(lower), names(par0))
+      lo[hit] <- lower[hit]
+      lo[is.na(lo)] <- -Inf
+    }
+    hi <- rep(Inf, length(par0))
+    names(hi) <- names(par0)
+    if (!is.null(upper)) {
+      hit <- intersect(names(upper), names(par0))
+      hi[hit] <- upper[hit]
+      hi[is.na(hi)] <- Inf
+    }
+    clamp <- function(par) pmin(pmax(par, lo), hi)
     par0 <- clamp(par0)
   } else {
+    lo <- NULL
+    hi <- NULL
     clamp <- identity
   }
   methods <- if (bounded) c("L-BFGS-B", "Nelder-Mead") else c("BFGS", "Nelder-Mead")
@@ -281,9 +297,9 @@
   for (method in methods) {
     opt <- tryCatch(
       if (identical(method, "L-BFGS-B")) {
-        optim(par = par0, fn = safe_objective, method = method, upper = upper)
+        optim(par = par0, fn = safe_objective, method = method, lower = lo, upper = hi)
       } else {
-        optim(par = par0, fn = function(par) safe_objective(clamp(par)), method = method)
+        suppressWarnings(optim(par = par0, fn = function(par) safe_objective(clamp(par)), method = method))
       },
       error = function(e) e
     )
@@ -323,6 +339,9 @@
   if ("sigma" %in% fix_params && (is.null(g_init) || is.null(g_init$sigma))) {
     stop("`fix_params = \"sigma\"` requires `g_init$sigma`.")
   }
+  if ("nugget" %in% fix_params && (is.null(g_init) || is.null(g_init$nugget))) {
+    stop("`fix_params = \"nugget\"` requires `g_init$nugget`.")
+  }
   invisible(TRUE)
 }
 
@@ -331,6 +350,7 @@
                                                safe_objective,
                                                eval_objective,
                                                failure_label,
+                                               lower = NULL,
                                                upper = NULL) {
   if (is.null(names(par0)) || any(names(par0) == "")) {
     stop("Internal error: Matern optimizer parameters must be named.")
@@ -350,6 +370,7 @@
     safe_objective = function(par_free) safe_objective(expand_par(par_free)),
     eval_objective = function(par_free) eval_objective(expand_par(par_free)),
     failure_label = failure_label,
+    lower = if (is.null(lower)) NULL else lower[intersect(names(lower), free_names)],
     upper = if (is.null(upper)) NULL else upper[intersect(names(upper), free_names)]
   )
   opt_res$free_names <- free_names
@@ -434,6 +455,485 @@
   )
 }
 
+.exact_matern_nugget_posterior <- function(x, s, f_mean, f_var, nugget_sd) {
+  x <- as.numeric(x)
+  s <- as.numeric(s)
+  f_mean <- as.numeric(f_mean)
+  f_var <- pmax(as.numeric(f_var), 0)
+  v_nug <- as.numeric(nugget_sd)^2
+  if (v_nug <= 0) {
+    return(list(
+      posterior = data.frame(
+        mean = f_mean,
+        sd = sqrt(f_var),
+        var = f_var,
+        second_moment = f_mean^2 + f_var
+      ),
+      alpha = rep(0, length(x)),
+      one_minus_alpha = rep(1, length(x)),
+      cond_var = rep(0, length(x))
+    ))
+  }
+  ratio <- v_nug / (s^2)
+  one_minus_alpha <- 1 / (1 + ratio)
+  alpha <- ifelse(is.infinite(ratio), 1, ratio * one_minus_alpha)
+  cond_var <- v_nug * one_minus_alpha
+  theta_mean <- alpha * x + one_minus_alpha * f_mean
+  theta_var <- pmax(cond_var + (one_minus_alpha^2) * f_var, 0)
+  list(
+    posterior = data.frame(
+      mean = theta_mean,
+      sd = sqrt(theta_var),
+      var = theta_var,
+      second_moment = theta_mean^2 + theta_var
+    ),
+    alpha = alpha,
+    one_minus_alpha = one_minus_alpha,
+    cond_var = cond_var
+  )
+}
+
+.exact_matern_pure_nugget_objective <- function(x, s, nugget_sd, beta_mode, beta0 = NULL, log_range = 0) {
+  x <- as.numeric(x)
+  s <- as.numeric(s)
+  nugget_sd <- as.numeric(nugget_sd)
+  if (!is.finite(nugget_sd) || nugget_sd < 0) stop("Matern nugget SD must be non-negative and finite.")
+  v_tot <- s^2 + nugget_sd^2
+  w_eff <- 1 / v_tot
+  if (identical(beta_mode, "empirical_bayes")) {
+    fitted_beta <- sum(w_eff * x) / sum(w_eff)
+  } else if (identical(beta_mode, "fixed")) {
+    fitted_beta <- .check_single_numeric(beta0, "beta0")
+  } else {
+    stop("Unsupported `beta_mode`: ", beta_mode)
+  }
+  log_marginal <- -0.5 * sum(log(2 * pi * v_tot) + (x - fitted_beta)^2 * w_eff)
+  list(
+    log_marginal = as.numeric(log_marginal),
+    fitted_beta = as.numeric(fitted_beta),
+    pure_nugget = TRUE,
+    log_range = as.numeric(log_range),
+    range = exp(as.numeric(log_range)),
+    sigma = 0,
+    nugget = nugget_sd,
+    s_eff = sqrt(v_tot),
+    stats = NULL
+  )
+}
+
+.exact_matern_eval_with_nugget <- function(x,
+                                           s,
+                                           A,
+                                           spde_template,
+                                           alpha,
+                                           d,
+                                           log_range,
+                                           sigma,
+                                           nugget_sd,
+                                           beta_mode,
+                                           beta_fixed = NULL,
+                                           data_stats_eff = NULL) {
+  if (any(!is.finite(c(log_range, sigma, nugget_sd)))) {
+    stop("All Matern hyperparameters must be finite.")
+  }
+  if (sigma < 0 || nugget_sd < 0) {
+    stop("Matern `sigma` and `nugget` must be non-negative.")
+  }
+  if (sigma == 0 && nugget_sd == 0) {
+    stop("At least one of Matern `sigma` or `nugget` must be positive.")
+  }
+  if (sigma <= 0) {
+    obj <- .exact_matern_pure_nugget_objective(
+      x = x, s = s, nugget_sd = nugget_sd,
+      beta_mode = beta_mode, beta0 = beta_fixed, log_range = log_range
+    )
+    .exact_matern_assert_loglik_valid(obj$log_marginal, s)
+    return(obj)
+  }
+  s_eff <- sqrt(as.numeric(s)^2 + nugget_sd^2)
+  obj <- if (identical(beta_mode, "empirical_bayes")) {
+    .exact_matern_profile_objective(
+      x = as.numeric(x), s = s_eff, A = A, spde_template = spde_template,
+      alpha = alpha, d = d, log_range = log_range, log_sigma = log(sigma),
+      data_stats = data_stats_eff
+    )
+  } else if (identical(beta_mode, "fixed")) {
+    .exact_matern_fixed_objective(
+      x = as.numeric(x), s = s_eff, A = A, spde_template = spde_template,
+      alpha = alpha, d = d, log_range = log_range, log_sigma = log(sigma),
+      beta0 = beta_fixed, data_stats = data_stats_eff
+    )
+  } else {
+    stop("Unsupported `beta_mode`: ", beta_mode)
+  }
+  .exact_matern_assert_loglik_valid(obj$log_marginal, s)
+  obj$pure_nugget <- FALSE
+  obj$log_range <- as.numeric(log_range)
+  obj$range <- exp(as.numeric(log_range))
+  obj$sigma <- as.numeric(sigma)
+  obj$nugget <- as.numeric(nugget_sd)
+  obj$s_eff <- s_eff
+  obj
+}
+
+.fit_matern_exact_known_noise_nugget <- function(x,
+                                                 s,
+                                                 A,
+                                                 spde_template,
+                                                 alpha,
+                                                 d,
+                                                 theta_init,
+                                                 sigma_init,
+                                                 sigma_init_raw = NULL,
+                                                 nugget_mode = c("estimate", "fixed"),
+                                                 nugget_value = 0,
+                                                 nugget_init = NULL,
+                                                 beta_mode,
+                                                 beta_fixed = NULL,
+                                                 suppress_warnings = TRUE,
+                                                 fix_g = FALSE,
+                                                 fix_params = character(),
+                                                 log_range_max = Inf,
+                                                 restart_par0 = NULL) {
+  nugget_mode <- match.arg(nugget_mode)
+  x <- as.numeric(x)
+  s <- as.numeric(s)
+  n_obs <- length(x)
+  if (isTRUE(fix_g)) {
+    fix_params <- unique(c(fix_params, "range", "sigma", "nugget"))
+  }
+
+  eval_sn <- function(log_range, sigma, nugget_sd, data_stats_eff = NULL) {
+    fn <- function() {
+      .exact_matern_eval_with_nugget(
+        x = x, s = s, A = A, spde_template = spde_template,
+        alpha = alpha, d = d, log_range = log_range,
+        sigma = sigma, nugget_sd = nugget_sd,
+        beta_mode = beta_mode, beta_fixed = beta_fixed,
+        data_stats_eff = data_stats_eff
+      )
+    }
+    if (suppress_warnings) suppressWarnings(fn()) else fn()
+  }
+
+  nugget_is_fixed <- identical(nugget_mode, "fixed") || ("nugget" %in% fix_params)
+  range_is_fixed <- "range" %in% fix_params
+  sigma_is_fixed <- "sigma" %in% fix_params
+
+  best_opt_res <- NULL
+  best_obj <- NULL
+  consider_obj <- function(cand_obj, cand_opt_res = NULL) {
+    if (is.null(cand_obj) || !is.finite(cand_obj$log_marginal)) return(invisible(NULL))
+    if (is.null(best_obj) || cand_obj$log_marginal > best_obj$log_marginal) {
+      best_obj <<- cand_obj
+      best_opt_res <<- cand_opt_res
+    }
+    invisible(NULL)
+  }
+
+  if (nugget_is_fixed) {
+    nug_fixed <- if (identical(nugget_mode, "fixed")) as.numeric(nugget_value) else as.numeric(nugget_init)
+    s_eff <- sqrt(s^2 + nug_fixed^2)
+    data_stats_eff <- .exact_matern_data_stats(x = x, s = s_eff, A = A)
+
+    if (sigma_is_fixed && !is.null(sigma_init_raw) && sigma_init_raw == 0) {
+      obj_pn <- eval_sn(min(theta_init, log_range_max), 0, nug_fixed)
+      best_obj <- obj_pn
+      best_opt_res <- list(opt = NULL, objective = obj_pn, method = "fixed",
+                           fixed_names = c("log_range", "log_sigma", "nugget"), free_names = character())
+    } else {
+      eval_par <- function(par) {
+        eval_sn(par[["log_range"]], exp(par[["log_sigma"]]), nug_fixed, data_stats_eff = data_stats_eff)
+      }
+      safe_par <- function(par) {
+        obj <- tryCatch(eval_par(par), error = function(e) e)
+        if (inherits(obj, "error")) return(1e100)
+        -obj$log_marginal
+      }
+      fixed_names <- .matern_fixed_log_param_names(fix_params)
+      sig0 <- if (!is.null(sigma_init_raw) && sigma_init_raw > 0) sigma_init_raw else sigma_init
+      par0 <- c(log_range = theta_init, log_sigma = log(sig0))
+      run_opt <- function(start) {
+        .matern_optimize_or_eval_objective(
+          par0 = start,
+          fixed_names = fixed_names,
+          safe_objective = safe_par,
+          eval_objective = eval_par,
+          failure_label = "Exact Matern (fixed nugget) optimization failed",
+          upper = c(log_range = log_range_max)
+        )
+      }
+      opt_res <- tryCatch(run_opt(par0), error = function(e) e)
+      if (!inherits(opt_res, "error")) {
+        consider_obj(opt_res$objective, opt_res)
+      }
+      if (!is.null(restart_par0) && length(setdiff(names(par0), fixed_names))) {
+        par_alt <- par0
+        free <- setdiff(names(par0), fixed_names)
+        par_alt[free] <- as.numeric(restart_par0[free])
+        if (any(abs(par_alt - par0) > 1e-8)) {
+          opt_alt <- tryCatch(run_opt(par_alt), error = function(e) e)
+          if (!inherits(opt_alt, "error")) {
+            opt_alt$restart_used <- TRUE
+            consider_obj(opt_alt$objective, opt_alt)
+          }
+        }
+      }
+      if (!sigma_is_fixed && nug_fixed > 0) {
+        obj_pn <- tryCatch(eval_sn(min(theta_init, log_range_max), 0, nug_fixed), error = function(e) NULL)
+        if (!is.null(obj_pn)) {
+          consider_obj(obj_pn, list(opt = NULL, objective = obj_pn, method = "pure_nugget_boundary",
+                                    fixed_names = fixed_names, free_names = setdiff(names(par0), fixed_names)))
+        }
+      }
+      if (is.null(best_obj)) stop(opt_res)
+    }
+  } else if (sigma_is_fixed) {
+    # Fixed smooth sigma, estimate nugget_var >= 0 (and range unless fixed)
+    sig_fixed <- if (!is.null(sigma_init_raw)) as.numeric(sigma_init_raw) else as.numeric(sigma_init)
+    nug0 <- if (!is.null(nugget_init) && is.finite(nugget_init) && nugget_init >= 0) nugget_init else 0.2 * sigma_init
+    par0 <- c(log_range = theta_init, nugget_var = nug0^2)
+    fixed_names <- if (range_is_fixed) "log_range" else character()
+    eval_par <- function(par) {
+      eval_sn(par[["log_range"]], sig_fixed, sqrt(max(par[["nugget_var"]], 0)))
+    }
+    safe_par <- function(par) {
+      obj <- tryCatch(eval_par(par), error = function(e) e)
+      if (inherits(obj, "error")) return(1e100)
+      -obj$log_marginal
+    }
+    if (!is.null(nugget_init)) {
+      init_obj <- tryCatch(eval_par(c(log_range = min(theta_init, log_range_max), nugget_var = nugget_init^2)),
+                           error = function(e) NULL)
+      if (!is.null(init_obj)) {
+        consider_obj(init_obj, list(opt = NULL, objective = init_obj, method = "init_guard",
+                                    fixed_names = fixed_names, free_names = setdiff(names(par0), fixed_names)))
+      }
+    }
+    opt_res <- tryCatch(
+      .matern_optimize_or_eval_objective(
+        par0 = par0,
+        fixed_names = fixed_names,
+        safe_objective = safe_par,
+        eval_objective = eval_par,
+        failure_label = "Exact Matern (nugget) optimization failed",
+        lower = c(log_range = -Inf, nugget_var = if (sig_fixed <= 0) 1e-16 else 0),
+        upper = c(log_range = log_range_max, nugget_var = Inf)
+      ),
+      error = function(e) e
+    )
+    if (!inherits(opt_res, "error")) {
+      consider_obj(opt_res$objective, opt_res)
+    }
+    if (is.null(best_obj)) stop(opt_res)
+  } else {
+    # Jointly estimate (log_range, log_sigma_tot, zeta in [0, 1])
+    # sigma = sigma_tot * sqrt(1 - zeta), nugget = sigma_tot * sqrt(zeta)
+    unpack_zeta <- function(par) {
+      sig_tot <- exp(par[["log_sigma_tot"]])
+      zeta <- min(max(par[["zeta"]], 0), 1)
+      if (zeta >= 1 - 1e-12) {
+        list(log_range = par[["log_range"]], sigma = 0, nugget_sd = sig_tot)
+      } else if (zeta <= 1e-12) {
+        list(log_range = par[["log_range"]], sigma = sig_tot, nugget_sd = 0)
+      } else {
+        list(log_range = par[["log_range"]], sigma = sig_tot * sqrt(1 - zeta), nugget_sd = sig_tot * sqrt(zeta))
+      }
+    }
+    eval_par <- function(par) {
+      u <- unpack_zeta(par)
+      eval_sn(u$log_range, u$sigma, u$nugget_sd)
+    }
+    safe_par <- function(par) {
+      obj <- tryCatch(eval_par(par), error = function(e) e)
+      if (inherits(obj, "error")) return(1e100)
+      -obj$log_marginal
+    }
+
+    has_warm_nug <- !is.null(nugget_init) && !is.null(sigma_init_raw) &&
+      is.finite(nugget_init) && is.finite(sigma_init_raw) &&
+      (sigma_init_raw^2 + nugget_init^2 > 0)
+    if (has_warm_nug) {
+      sig_tot0 <- sqrt(sigma_init_raw^2 + nugget_init^2)
+      zeta0 <- (nugget_init^2) / (sigma_init_raw^2 + nugget_init^2)
+    } else {
+      sig_tot0 <- sigma_init
+      zeta0 <- 0.2
+    }
+
+    fixed_names <- if (range_is_fixed) "log_range" else character()
+    par0 <- c(log_range = theta_init, log_sigma_tot = log(sig_tot0), zeta = zeta0)
+
+    # Evaluate warm start directly so backfitting never decreases marginal log-likelihood.
+    if (has_warm_nug) {
+      par_warm <- par0
+      par_warm[["log_range"]] <- min(par_warm[["log_range"]], log_range_max)
+      obj_warm <- tryCatch(eval_par(par_warm), error = function(e) NULL)
+      if (!is.null(obj_warm)) {
+        consider_obj(obj_warm, list(opt = NULL, objective = obj_warm, method = "warm_init",
+                                    fixed_names = fixed_names, free_names = setdiff(names(par0), fixed_names)))
+      }
+    }
+
+    run_opt <- function(start) {
+      .matern_optimize_or_eval_objective(
+        par0 = start,
+        fixed_names = fixed_names,
+        safe_objective = safe_par,
+        eval_objective = eval_par,
+        failure_label = "Exact Matern (nugget) optimization failed",
+        lower = c(log_range = -Inf, log_sigma_tot = -Inf, zeta = 0),
+        upper = c(log_range = log_range_max, log_sigma_tot = Inf, zeta = 1)
+      )
+    }
+
+    opt_res <- tryCatch(run_opt(par0), error = function(e) e)
+    if (!inherits(opt_res, "error")) {
+      consider_obj(opt_res$objective, opt_res)
+    }
+
+    # Exact 1D check on the pure-nugget boundary (zeta = 1, i.e., normal EBNM)
+    # on cold starts or whenever the optimizer approached the pure-nugget side.
+    cur_zeta <- if (is.null(best_obj)) 1 else {
+      tv_cur <- best_obj$sigma^2 + best_obj$nugget^2
+      if (tv_cur > 0) best_obj$nugget^2 / tv_cur else 1
+    }
+    if (!has_warm_nug || cur_zeta > 0.5 || !is.null(restart_par0)) {
+      sc_ref <- max(sig_tot0, stats::sd(x), mean(s), 1e-3)
+      lr_pn <- min(theta_init, log_range_max)
+      pn_opt <- tryCatch(
+        stats::optimize(
+          f = function(lsig) {
+            o <- tryCatch(eval_sn(lr_pn, 0, exp(lsig)), error = function(e) NULL)
+            if (is.null(o) || !is.finite(o$log_marginal)) 1e100 else -o$log_marginal
+          },
+          interval = c(log(1e-8 * sc_ref), log(1e3 * sc_ref))
+        ),
+        error = function(e) NULL
+      )
+      if (!is.null(pn_opt) && is.finite(pn_opt$objective) && pn_opt$objective < 1e99) {
+        obj_pn <- tryCatch(eval_sn(lr_pn, 0, exp(pn_opt$minimum)), error = function(e) NULL)
+        if (!is.null(obj_pn)) {
+          consider_obj(obj_pn, list(opt = NULL, objective = obj_pn, method = "pure_nugget_boundary",
+                                    fixed_names = fixed_names, free_names = setdiff(names(par0), fixed_names)))
+        }
+      }
+    }
+
+    # On cold starts (or explicit restarts), if the optimizer landed on pure nugget,
+    # also probe an interior smooth start once.
+    if (!has_warm_nug && !is.null(best_obj) && isTRUE(best_obj$pure_nugget)) {
+      par_sm <- c(log_range = theta_init, log_sigma_tot = log(sigma_init), zeta = 0.1)
+      opt_sm <- tryCatch(run_opt(par_sm), error = function(e) e)
+      if (!inherits(opt_sm, "error")) {
+        opt_sm$restart_used <- TRUE
+        consider_obj(opt_sm$objective, opt_sm)
+      }
+    }
+
+    if (!is.null(restart_par0)) {
+      par_alt <- c(
+        log_range = if (range_is_fixed) theta_init else as.numeric(restart_par0[["log_range"]]),
+        log_sigma_tot = as.numeric(restart_par0[["log_sigma"]]),
+        zeta = 0.2
+      )
+      if (any(abs(par_alt - par0) > 1e-8)) {
+        opt_alt <- tryCatch(run_opt(par_alt), error = function(e) e)
+        if (!inherits(opt_alt, "error")) {
+          opt_alt$restart_used <- TRUE
+          consider_obj(opt_alt$objective, opt_alt)
+        }
+      }
+    }
+
+    if (is.null(best_obj)) stop(opt_res)
+  }
+
+  objective_opt <- best_obj
+  nug_hat <- as.numeric(objective_opt$nugget)
+  beta_hat <- as.numeric(objective_opt$fitted_beta)
+
+  if (isTRUE(objective_opt$pure_nugget)) {
+    f_mean <- rep(beta_hat, n_obs)
+    f_var <- rep(0, n_obs)
+    nug_post <- .exact_matern_nugget_posterior(x, s, f_mean, f_var, nug_hat)
+    n_lat <- ncol(A)
+    posterior_spatial_field <- data.frame(
+      ID = seq_len(n_lat),
+      mean = rep(0, n_lat),
+      sd = rep(0, n_lat),
+      `0.025quant` = rep(0, n_lat),
+      `0.5quant` = rep(0, n_lat),
+      `0.975quant` = rep(0, n_lat),
+      mode = rep(0, n_lat),
+      kld = rep(0, n_lat),
+      var = rep(0, n_lat),
+      check.names = FALSE
+    )
+    fitted_g <- Matern(theta = objective_opt$log_range, sigma = 0, beta = beta_hat, nugget = nug_hat)
+    posterior_sampler <- function(nsamp) {
+      matrix(
+        stats::rnorm(nsamp * n_obs,
+                     mean = rep(nug_post$posterior$mean, each = nsamp),
+                     sd = rep(nug_post$posterior$sd, each = nsamp)),
+        nrow = nsamp, ncol = n_obs
+      )
+    }
+    smooth_post <- data.frame(
+      mean = f_mean, sd = rep(0, n_obs), var = f_var, second_moment = f_mean^2
+    )
+    smoothness_val <- 0
+  } else {
+    state <- .exact_matern_posterior_from_stats(
+      x = x,
+      s = objective_opt$s_eff,
+      A = A,
+      stats = objective_opt$stats,
+      beta0 = beta_hat,
+      log_marginal = objective_opt$log_marginal
+    )
+    f_mean <- state$posterior$mean
+    f_var <- state$posterior$var
+    nug_post <- .exact_matern_nugget_posterior(x, s, f_mean, f_var, nug_hat)
+    posterior_spatial_field <- state$posterior_spatial_field
+    fitted_g <- Matern(theta = log(state$range), sigma = state$sigma, beta = beta_hat, nugget = nug_hat)
+    posterior_sampler <- function(nsamp) {
+      samps_w <- .sample_spd_precision(state$Q_post_factor, state$post_mean_latent, nsamp)
+      f_samps <- sweep(t(as.matrix(A %*% t(samps_w))), 2L, state$fitted_beta, `+`)
+      if (nug_hat <= 0) {
+        return(f_samps)
+      }
+      cond_mean <- sweep(sweep(f_samps, 2L, nug_post$one_minus_alpha, `*`), 2L, nug_post$alpha * x, `+`)
+      noise <- matrix(stats::rnorm(nsamp * n_obs), nrow = nsamp, ncol = n_obs)
+      cond_mean + sweep(noise, 2L, sqrt(nug_post$cond_var), `*`)
+    }
+    smooth_post <- state$posterior
+    tot_var <- state$sigma^2 + nug_hat^2
+    smoothness_val <- if (tot_var > 0) state$sigma^2 / tot_var else NA_real_
+  }
+
+  log_likelihood <- as.numeric(objective_opt$log_marginal)
+  class(log_likelihood) <- "logLik"
+
+  list(
+    posterior = nug_post$posterior,
+    posterior_smooth = smooth_post,
+    fitted_g = fitted_g,
+    fitted_beta = beta_hat,
+    nugget = nug_hat,
+    smoothness = smoothness_val,
+    beta_mode = beta_mode,
+    log_likelihood = log_likelihood,
+    log_likelihood_semantics = paste0("exact_", beta_mode),
+    posterior_sampler = posterior_sampler,
+    posterior_spatial_field = posterior_spatial_field,
+    backend = "exact",
+    link = "identity",
+    prior_family = "identity_Matern",
+    exact_optimization = .matern_exact_optimization_diagnostics(best_opt_res)
+  )
+}
+
 .fit_matern_exact_known_noise <- function(x,
                                           s,
                                           A,
@@ -448,7 +948,26 @@
                                           fix_g = FALSE,
                                           fix_params = character(),
                                           log_range_max = Inf,
-                                          restart_par0 = NULL) {
+                                          restart_par0 = NULL,
+                                          nugget_mode = "none",
+                                          nugget_value = 0,
+                                          nugget_init = NULL,
+                                          sigma_init_raw = NULL) {
+  if (!identical(nugget_mode, "none")) {
+    return(.fit_matern_exact_known_noise_nugget(
+      x = x, s = s, A = A, spde_template = spde_template,
+      alpha = alpha, d = d,
+      theta_init = theta_init, sigma_init = sigma_init,
+      sigma_init_raw = sigma_init_raw,
+      nugget_mode = nugget_mode, nugget_value = nugget_value,
+      nugget_init = nugget_init,
+      beta_mode = beta_mode, beta_fixed = beta_fixed,
+      suppress_warnings = suppress_warnings,
+      fix_g = fix_g, fix_params = fix_params,
+      log_range_max = log_range_max,
+      restart_par0 = restart_par0
+    ))
+  }
   if (isTRUE(fix_g)) fix_params <- unique(c(fix_params, "range", "sigma"))
   fixed_names <- .matern_fixed_log_param_names(fix_params)
   data_stats <- .exact_matern_data_stats(x = as.numeric(x), s = as.numeric(s), A = A)

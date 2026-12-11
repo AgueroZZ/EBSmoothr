@@ -16,7 +16,8 @@ ebnm_Matern_generator(
   link = c("identity", "softplus", "log"),
   intercept = FALSE,
   range_max = NULL,
-  restart = FALSE
+  restart = FALSE,
+  nugget = FALSE
 )
 }
 \arguments{
@@ -55,6 +56,13 @@ bound).}
 \item{restart}{Logical; for \code{backend = "exact"}, when \code{g_init}
 supplies a range or sigma, also optimize from the cold start and keep the
 higher log marginal likelihood (default \code{FALSE}).}
+
+\item{nugget}{Optional independent white-noise (nugget) component added to
+the Matern prior (\code{link = "identity"} and \code{backend = "exact"}
+only): \code{FALSE} (default, no nugget), \code{TRUE} (estimate the nugget
+standard deviation by empirical Bayes jointly with the Matern parameters),
+or a single non-negative finite number specifying a fixed nugget standard
+deviation.}
 }
 \value{
 A function with signature

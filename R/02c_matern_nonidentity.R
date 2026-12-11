@@ -897,6 +897,12 @@
 #' @param restart Logical; for \code{backend = "exact"}, when \code{g_init}
 #'   supplies a range or sigma, also optimize from the cold start and keep the
 #'   higher log marginal likelihood (default \code{FALSE}).
+#' @param nugget Optional independent white-noise (nugget) component added to
+#'   the Matern prior (\code{link = "identity"} and \code{backend = "exact"}
+#'   only): \code{FALSE} (default, no nugget), \code{TRUE} (estimate the nugget
+#'   standard deviation by empirical Bayes jointly with the Matern parameters),
+#'   or a single non-negative finite number specifying a fixed nugget standard
+#'   deviation.
 #'
 #' @return A function with signature
 #'   \code{function(x, s, g_init = NULL, fix_g = FALSE, beta_fixed = NULL, fix_params = character(), output = NULL)}
@@ -922,7 +928,8 @@ ebnm_Matern_generator <- function(locations = NULL,
                                   link = c("identity", "softplus", "log"),
                                   intercept = FALSE,
                                   range_max = NULL,
-                                  restart = FALSE) {
+                                  restart = FALSE,
+                                  nugget = FALSE) {
   alpha_missing <- missing(alpha)
   backend <- match.arg(backend)
   link <- match.arg(link)
@@ -933,8 +940,13 @@ ebnm_Matern_generator <- function(locations = NULL,
   if (!is.logical(restart) || length(restart) != 1L || is.na(restart)) {
     stop("`restart` must be TRUE or FALSE.")
   }
+  nugget_spec <- .parse_matern_nugget(nugget)
 
   backend_use <- .matern_resolve_backend(backend = backend, link = link)
+  if (!identical(nugget_spec$mode, "none") &&
+      (!identical(link, "identity") || !identical(backend_use, "exact"))) {
+    stop("`nugget` is currently supported only for `link = \"identity\"` with `backend = \"exact\"`.")
+  }
 
   setup0 <- .resolve_matern_setup(
     locations = locations,
@@ -973,11 +985,21 @@ ebnm_Matern_generator <- function(locations = NULL,
       stop("`fix_g` must be TRUE or FALSE.")
     }
 
+    allowed_fix <- if (identical(nugget_spec$mode, "estimate")) {
+      c("range", "sigma", "nugget", "beta")
+    } else {
+      c("range", "sigma", "beta")
+    }
+    fix_g_params <- if (identical(nugget_spec$mode, "estimate")) {
+      c("range", "sigma", "nugget")
+    } else {
+      c("range", "sigma")
+    }
     fix_params_use <- .normalize_fix_params(
       fix_params = fix_params,
-      allowed = c("range", "sigma", "beta"),
+      allowed = allowed_fix,
       fix_g = fix_g,
-      fix_g_params = c("range", "sigma"),
+      fix_g_params = fix_g_params,
       nm = "fix_params"
     )
     .validate_matern_fixed_param_values(fix_params_use, g_init)
@@ -1038,7 +1060,11 @@ ebnm_Matern_generator <- function(locations = NULL,
         fix_g = fix_g,
         fix_params = fix_params_use,
         log_range_max = log_range_max0,
-        restart_par0 = restart_par0
+        restart_par0 = restart_par0,
+        nugget_mode = nugget_spec$mode,
+        nugget_value = nugget_spec$value,
+        nugget_init = resolved_init$nugget_init,
+        sigma_init_raw = resolved_init$sigma_init_raw
       )
     } else if (identical(backend_use, "fisher_pql")) {
       .fit_matern_fisher_pql_exact_stepA(

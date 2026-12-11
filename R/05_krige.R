@@ -253,7 +253,6 @@
     stop("length(x) = ", length(x), " does not match the ", nrow(Ao),
          " observed locations of the setup.", call. = FALSE)
   }
-  Q0 <- .krige_prior_precision(g, info)
   q <- ncol(Ao)
   pX <- ncol(Xo)
   ## Entries with s = Inf carry no information whatever their x (flashier
@@ -262,17 +261,23 @@
   if (any(!is.finite(x[is.finite(s)]))) {
     stop("`x` must be finite where `s` is finite.", call. = FALSE)
   }
-  x[!is.finite(s)] <- 0
-  w <- 1 / s^2
   beta_fixed <- if (is.null(g$beta)) rep(0, pX) else as.numeric(g$beta)
   if (length(beta_fixed) != pX) stop("`g$beta` must have length ", pX, ".", call. = FALSE)
+  if (identical(info$type, "Matern") && as.numeric(g$sigma) == 0) {
+    return(list(mean = rep(0, q), Sigma = matrix(0, q, q), q = q, pX = pX,
+                beta_fixed = beta_fixed, zero_field = TRUE))
+  }
+  Q0 <- .krige_prior_precision(g, info)
+  nug <- if (identical(info$type, "Matern")) .matern_g_nugget(g) else 0
+  x[!is.finite(s)] <- 0
+  w <- 1 / (s^2 + nug^2)
   y <- as.numeric(x - Xo %*% beta_fixed)
   Qpost <- Q0 + crossprod(Ao, w * Ao)
   Qpost <- (Qpost + t(Qpost)) / 2
   R <- chol(Qpost)
   Sigma <- chol2inv(R)
   mean <- as.numeric(Sigma %*% crossprod(Ao, w * y))
-  list(mean = mean, Sigma = Sigma, q = q, pX = pX, beta_fixed = beta_fixed)
+  list(mean = mean, Sigma = Sigma, q = q, pX = pX, beta_fixed = beta_fixed, zero_field = FALSE)
 }
 
 ## pseudo-inverse of a symmetric PSD matrix (drops directions with zero prior variance,
@@ -390,22 +395,32 @@ krige_GP <- function(fit, setup, new_locations, method = c("analytical", "fem"),
   post <- .krige_latent_posterior(parts$x, parts$s, parts$g, info)
   des <- .krige_design(info, loc_new, warn_outside = identical(method, "fem"))
 
-  if (identical(method, "fem")) {
-    Mg <- des$A
-    Kc <- if (return_cov) matrix(0, nrow(loc_new), nrow(loc_new)) else rep(0, nrow(loc_new))
+  if (isTRUE(post$zero_field)) {
+    mean <- as.numeric(des$X %*% post$beta_fixed)
+    if (return_cov) {
+      cov <- matrix(0, nrow(loc_new), nrow(loc_new))
+      v <- rep(0, nrow(loc_new))
+    } else {
+      v <- rep(0, nrow(loc_new))
+    }
   } else {
-    cond <- .krige_conditional(loc_new, parts$g, info, full_cov = return_cov)
-    Mg <- cond$C %*% info$A_obs       # g(t*) = C A_obs u + independent conditional noise
-    Kc <- cond$Kc
-  }
-  M <- Mg
-  mean <- as.numeric(M %*% post$mean + des$X %*% post$beta_fixed)
-  if (return_cov) {
-    cov <- M %*% post$Sigma %*% t(M) + Kc
-    cov <- (cov + t(cov)) / 2
-    v <- diag(cov)
-  } else {
-    v <- rowSums((M %*% post$Sigma) * M) + Kc
+    if (identical(method, "fem")) {
+      Mg <- des$A
+      Kc <- if (return_cov) matrix(0, nrow(loc_new), nrow(loc_new)) else rep(0, nrow(loc_new))
+    } else {
+      cond <- .krige_conditional(loc_new, parts$g, info, full_cov = return_cov)
+      Mg <- cond$C %*% info$A_obs       # g(t*) = C A_obs u + independent conditional noise
+      Kc <- cond$Kc
+    }
+    M <- Mg
+    mean <- as.numeric(M %*% post$mean + des$X %*% post$beta_fixed)
+    if (return_cov) {
+      cov <- M %*% post$Sigma %*% t(M) + Kc
+      cov <- (cov + t(cov)) / 2
+      v <- diag(cov)
+    } else {
+      v <- rowSums((M %*% post$Sigma) * M) + Kc
+    }
   }
   sd <- sqrt(pmax(v, 0))
   zq <- stats::qnorm(1 - (1 - level) / 2)
@@ -493,25 +508,36 @@ krige_flash <- function(fl, setup, new_locations, n = 1, method = c("analytical"
     Xo <- .krige_fixed_design_obs(info)
     beta <- if (is.null(g$beta)) rep(0, ncol(Xo)) else as.numeric(g$beta)
     des <- .krige_design(info, loc_new, warn_outside = identical(method, "fem") && j == 1L)
-    resid <- as.numeric(m - Xo %*% beta)
-    if (identical(method, "analytical")) {
-      Kno <- .krige_cov(loc_new, info$loc, g, info)
-      Koo <- .krige_cov(info$loc, info$loc, g, info)
-      curve <- as.numeric(des$X %*% beta + Kno %*% (.krige_pinv_psd(Koo) %*% resid))
-    } else {
-      ## The representation must be determined by the posterior means: a
-      ## rank-deficient A_obs (e.g. every 2-d mesh, with more nodes than
-      ## locations) is consistent but underdetermined, and a least-squares
-      ## solve would silently set the free coefficients to the prior mean.
-      qr_A <- qr(as.matrix(info$A_obs))
-      u <- if (qr_A$rank == ncol(info$A_obs)) qr.coef(qr_A, resid) else NULL
-      if (is.null(u) || anyNA(u) ||
-          max(abs(info$A_obs %*% u - resid)) > 1e-8 * max(1, max(abs(m)))) {
-        stop(sprintf(paste0("Factor %d: the finite representation is not determined by the ",
-                            "posterior means at the observed locations; use method = ",
-                            "\"analytical\", or krige_GP() with flash_ebnm_data()."), k), call. = FALSE)
+    nug <- if (identical(type, "Matern")) .matern_g_nugget(g) else 0
+    if (nug > 0) {
+      if (as.numeric(g$sigma) == 0) {
+        curve <- as.numeric(des$X %*% beta)
+      } else {
+        prob <- flash_ebnm_data(fl, k = k, n = n)
+        curve <- krige_GP(prob, setup = setups[[k]], new_locations = loc_new,
+                          method = method, boundary = boundary)$mean
       }
-      curve <- as.numeric(des$A %*% u + des$X %*% beta)
+    } else {
+      resid <- as.numeric(m - Xo %*% beta)
+      if (identical(method, "analytical")) {
+        Kno <- .krige_cov(loc_new, info$loc, g, info)
+        Koo <- .krige_cov(info$loc, info$loc, g, info)
+        curve <- as.numeric(des$X %*% beta + Kno %*% (.krige_pinv_psd(Koo) %*% resid))
+      } else {
+        ## The representation must be determined by the posterior means: a
+        ## rank-deficient A_obs (e.g. every 2-d mesh, with more nodes than
+        ## locations) is consistent but underdetermined, and a least-squares
+        ## solve would silently set the free coefficients to the prior mean.
+        qr_A <- qr(as.matrix(info$A_obs))
+        u <- if (qr_A$rank == ncol(info$A_obs)) qr.coef(qr_A, resid) else NULL
+        if (is.null(u) || anyNA(u) ||
+            max(abs(info$A_obs %*% u - resid)) > 1e-8 * max(1, max(abs(m)))) {
+          stop(sprintf(paste0("Factor %d: the finite representation is not determined by the ",
+                              "posterior means at the observed locations; use method = ",
+                              "\"analytical\", or krige_GP() with flash_ebnm_data()."), k), call. = FALSE)
+        }
+        curve <- as.numeric(des$A %*% u + des$X %*% beta)
+      }
     }
     if (identical(normalize, "ldf")) curve <- curve / sqrt(sum(m^2))
     out[, j] <- curve

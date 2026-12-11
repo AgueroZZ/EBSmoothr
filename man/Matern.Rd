@@ -4,17 +4,22 @@
 \alias{Matern}
 \title{Define the Matern GP Family}
 \usage{
-Matern(theta = NULL, sigma = 1, beta = 0)
+Matern(theta = NULL, sigma = 1, beta = 0, nugget = 0)
 }
 \arguments{
 \item{theta}{Numeric scalar. Log-transformed range parameter. Defaults to
 \code{NULL}.}
 
 \item{sigma}{Numeric scalar. Latent-field marginal standard deviation on the
-natural scale. Defaults to \code{1}.}
+natural scale. Must be positive when \code{nugget = 0}, and non-negative
+when \code{nugget > 0}. Defaults to \code{1}.}
 
 \item{beta}{Optional scalar intercept state stored alongside the Matern
 hyperparameters. Defaults to \code{0}.}
+
+\item{nugget}{Non-negative numeric scalar. Standard deviation of an optional
+independent white-noise (nugget) component added to the smooth Matern
+field. Defaults to \code{0}.}
 }
 \value{
 An object of class \code{"Matern"}.

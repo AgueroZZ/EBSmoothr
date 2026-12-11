@@ -209,6 +209,34 @@
   .response_beta_init(x, s = s, link = link)
 }
 
+.parse_matern_nugget <- function(nugget) {
+  if (isFALSE(nugget)) {
+    return(list(mode = "none", value = 0))
+  }
+  if (isTRUE(nugget)) {
+    return(list(mode = "estimate", value = NA_real_))
+  }
+  if (is.numeric(nugget) && length(nugget) == 1L && is.finite(nugget) && nugget >= 0) {
+    val <- as.numeric(nugget)
+    if (val == 0) {
+      return(list(mode = "none", value = 0))
+    }
+    return(list(mode = "fixed", value = val))
+  }
+  stop("`nugget` must be FALSE, TRUE, or a single non-negative finite number.")
+}
+
+.matern_g_nugget <- function(g) {
+  if (is.null(g) || is.null(g$nugget)) {
+    return(0)
+  }
+  val <- .check_single_numeric(g$nugget, "g$nugget")
+  if (val < 0) {
+    stop("`nugget` must be non-negative.")
+  }
+  as.numeric(val)
+}
+
 .resolve_matern_g_init <- function(x,
                                    s = NULL,
                                    g_init = NULL,
@@ -240,13 +268,20 @@
   } else {
     log(penalty_range0)
   }
-  sigma_init <- if (!is.null(g_init) && !is.null(g_init$sigma)) {
+  sigma_init_raw <- if (!is.null(g_init) && !is.null(g_init$sigma)) {
     .check_single_numeric(g_init$sigma, "g_init$sigma")
   } else {
-    sigma_data
+    NULL
   }
+  sigma_init <- if (!is.null(sigma_init_raw)) sigma_init_raw else sigma_data
   if (!is.finite(sigma_init) || sigma_init <= 0) {
     sigma_init <- sigma_data
+  }
+
+  nugget_init <- if (!is.null(g_init) && !is.null(g_init$nugget)) {
+    .matern_g_nugget(g_init)
+  } else {
+    NULL
   }
 
   noise_sd_init <- noise_data
@@ -257,13 +292,16 @@
   list(
     theta_init = theta_init,
     sigma_init = sigma_init,
+    sigma_init_raw = sigma_init_raw,
+    nugget_init = nugget_init,
     beta_init = as.numeric(beta_init),
     noise_sd_init = as.numeric(noise_sd_init),
     sigma_data = as.numeric(sigma_data),
     g_init = Matern(
       theta = theta_init,
-      sigma = sigma_init,
-      beta = beta_init
+      sigma = if (!is.null(sigma_init_raw) && sigma_init_raw >= 0 && (!is.null(nugget_init) && nugget_init > 0)) sigma_init_raw else sigma_init,
+      beta = beta_init,
+      nugget = if (is.null(nugget_init)) 0 else nugget_init
     )
   )
 }
@@ -423,9 +461,13 @@ Matern_setup <- function(locations,
 #' @param theta Numeric scalar. Log-transformed range parameter. Defaults to
 #'   \code{NULL}.
 #' @param sigma Numeric scalar. Latent-field marginal standard deviation on the
-#'   natural scale. Defaults to \code{1}.
+#'   natural scale. Must be positive when \code{nugget = 0}, and non-negative
+#'   when \code{nugget > 0}. Defaults to \code{1}.
 #' @param beta Optional scalar intercept state stored alongside the Matern
 #'   hyperparameters. Defaults to \code{0}.
+#' @param nugget Non-negative numeric scalar. Standard deviation of an optional
+#'   independent white-noise (nugget) component added to the smooth Matern
+#'   field. Defaults to \code{0}.
 #'
 #' @return An object of class \code{"Matern"}.
 #'
@@ -434,13 +476,20 @@ Matern_setup <- function(locations,
 #' g
 #'
 #' @export
-Matern <- function(theta = NULL, sigma = 1, beta = 0) {
+Matern <- function(theta = NULL, sigma = 1, beta = 0, nugget = 0) {
   if (!is.null(theta)) {
     theta <- .check_single_numeric(theta, "theta")
   }
+  nugget <- .check_single_numeric(nugget, "nugget")
+  if (nugget < 0) {
+    stop("`nugget` must be non-negative.")
+  }
   sigma <- .check_single_numeric(sigma, "sigma")
-  if (sigma <= 0) {
+  if (nugget == 0 && sigma <= 0) {
     stop("`sigma` must be positive.")
+  }
+  if (sigma < 0) {
+    stop("`sigma` must be non-negative.")
   }
 
   beta <- .check_optional_beta_vector(beta, "beta", expected_length = 1L)
@@ -449,7 +498,8 @@ Matern <- function(theta = NULL, sigma = 1, beta = 0) {
     list(
       theta = theta,
       sigma = sigma,
-      beta = beta
+      beta = beta,
+      nugget = nugget
     ),
     class = "Matern"
   )

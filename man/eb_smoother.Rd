@@ -20,6 +20,7 @@ eb_smoother(
   pql_inner_iter = 20L,
   range_max = NULL,
   restart = FALSE,
+  nugget = FALSE,
   alpha = 2,
   max.edge = NULL,
   suppress_warnings = TRUE
@@ -64,6 +65,10 @@ diameter).}
 
 \item{restart}{Matern \code{backend = "exact"} only: whether to also try a cold
 start when \code{g_init} is provided.}
+
+\item{nugget}{Matern \code{link = "identity"} with known \code{s} only: \code{FALSE}
+(default, no nugget), \code{TRUE} (estimate nugget SD by empirical Bayes), or a
+fixed non-negative finite nugget SD. Cannot be used when \code{s = NULL}.}
 
 \item{alpha}{Smoothness order passed to \code{\link[=Matern_setup]{Matern_setup()}} when building Matern
 setup from \code{locations} (default \code{2}).}

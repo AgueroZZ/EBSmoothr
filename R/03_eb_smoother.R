@@ -25,10 +25,15 @@
 .eb_smoother_prior_parameters <- function(x) {
   if (is.null(x$fitted_g)) return(NULL)
   if (identical(x$family, "matern")) {
-    return(list(
+    out <- list(
       range = if (length(x$fitted_g$theta) == 1L && is.finite(x$fitted_g$theta)) exp(x$fitted_g$theta) else NA_real_,
       sigma = if (length(x$fitted_g$sigma) == 1L) as.numeric(x$fitted_g$sigma) else NA_real_
-    ))
+    )
+    if (!is.null(x$fitted_g$nugget) && length(x$fitted_g$nugget) == 1L &&
+        is.finite(x$fitted_g$nugget) && x$fitted_g$nugget > 0) {
+      out$nugget <- as.numeric(x$fitted_g$nugget)
+    }
+    return(out)
   }
   if (identical(x$family, "lgp")) {
     return(list(scale = if (length(x$fitted_g$scale) == 1L) as.numeric(x$fitted_g$scale) else NA_real_))
@@ -165,6 +170,9 @@ print.summary.eb_smoother_fit <- function(x, ...) {
 #'   diameter).
 #' @param restart Matern `backend = "exact"` only: whether to also try a cold
 #'   start when `g_init` is provided.
+#' @param nugget Matern `link = "identity"` with known `s` only: `FALSE`
+#'   (default, no nugget), `TRUE` (estimate nugget SD by empirical Bayes), or a
+#'   fixed non-negative finite nugget SD. Cannot be used when `s = NULL`.
 #' @param alpha Smoothness order passed to [Matern_setup()] when building Matern
 #'   setup from `locations` (default `2`).
 #' @param max.edge Optional 2D mesh edge control when building Matern setup from
@@ -197,6 +205,7 @@ eb_smoother <- function(x,
                         pql_inner_iter = 20L,
                         range_max = NULL,
                         restart = FALSE,
+                        nugget = FALSE,
                         alpha = 2,
                         max.edge = NULL,
                         suppress_warnings = TRUE) {
@@ -213,8 +222,15 @@ eb_smoother <- function(x,
   if (!is.logical(intercept) || length(intercept) != 1L || is.na(intercept)) {
     stop("`intercept` must be TRUE or FALSE.")
   }
+  nugget_spec <- .parse_matern_nugget(nugget)
+  if (!identical(nugget_spec$mode, "none") && !identical(family, "matern")) {
+    stop("`nugget` is only supported for `family = \"matern\"`.")
+  }
 
   s_known <- !is.null(s)
+  if (!s_known && !identical(nugget_spec$mode, "none")) {
+    stop("`nugget` cannot be used when `s = NULL` because it is unidentifiable from unknown observation noise.")
+  }
   if (s_known) {
     s_vec <- .normalize_known_s(s, n)
     if (identical(family, "matern")) {
@@ -229,7 +245,8 @@ eb_smoother <- function(x,
         link = link,
         intercept = intercept,
         range_max = range_max,
-        restart = restart
+        restart = restart,
+        nugget = nugget
       )
     } else {
       if (is.null(setup)) {
