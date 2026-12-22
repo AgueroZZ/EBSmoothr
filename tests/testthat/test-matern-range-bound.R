@@ -19,9 +19,10 @@ test_that("a warm start far beyond the domain no longer traps the exact optimize
   expect_equal(as.numeric(warm$log_likelihood), as.numeric(cold$log_likelihood), tolerance = 1e-6)
   expect_lte(exp(warm$fitted_g$theta), 20 * diff(range(d$t)) * (1 + 1e-8))
 
-  old <- ebnm_Matern_generator(setup = Matern_setup(d$t, alpha = 2), range_max = Inf, restart = FALSE)
-  warm_old <- old(d$x, d$s, g_init = d$g_trap, beta_fixed = 0, output = out)
-  expect_gt(as.numeric(warm$log_likelihood), as.numeric(warm_old$log_likelihood))
+  ## The optimum, evaluated in 60-digit arithmetic. An unbounded fit is no reference: at
+  ## the trap's range (2e4) double precision overstates the log-likelihood by up to 4.5,
+  ## by an amount that depends on the BLAS.
+  expect_equal(as.numeric(warm$log_likelihood), 108.10623, tolerance = 1e-6)
 })
 
 test_that("restart keeps the better of the warm and default starts", {

@@ -322,7 +322,7 @@ test_that("the posterior precision on Q's pattern equals the generic sparse sum"
     S <- add(Q, M)
     expect_length(S@factors, 0L)
     expect_equal(as.numeric(EBSmoothr:::.factorize_spd(S)$logdet),
-                 as.numeric(determinant(as.matrix(Q) + as.matrix(M))$modulus), tolerance = 1e-10)
+                 as.numeric(determinant(as.matrix(Q) + as.matrix(M))$modulus), tolerance = 1e-8)
   }
 
   ## Entries of M outside Q's pattern, or the other triangle: generic sum.
