@@ -728,3 +728,22 @@ test_that("ebnm_bspline_unimodal() spans the full unimodal cone, enforces KL <= 
     expect_true(all(apply(fl$L_pm, 2L, count_strict_peaks) == 1L))
   }
 })
+
+test_that("scale_exponential allows 1000 variational EM iterations by default", {
+  set.seed(1)
+  tt <- seq(0, 1, length.out = 100)
+  x <- 2.5 * exp(-((tt - 0.35) / 0.12)^2) + rnorm(100, sd = 0.3)
+  iters <- function(fam, ...) {
+    ebnm_bspline_nn(x, 0.3, t = tt, prior_family = fam, ...)$diagnostics$n_iter
+  }
+  expect_gt(iters("scale_exponential"), 100L)
+  expect_lte(iters("scale_exponential"), 1000L)
+  expect_lte(iters("point_exponential"), 100L)
+  expect_equal(iters("scale_exponential", maxiter = 7L), 7L)
+  gen <- ebnm_bspline_nn_generator(tt, prior_family = "scale_exponential")
+  fit <- gen(x, 0.3)
+  expect_equal(fit$diagnostics$n_iter, iters("scale_exponential"))
+  ## More iterations only raise the ELBO.
+  short <- ebnm_bspline_nn(x, 0.3, t = tt, prior_family = "scale_exponential", maxiter = 100L)
+  expect_gt(as.numeric(fit$log_likelihood), as.numeric(short$log_likelihood))
+})

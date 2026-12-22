@@ -11,7 +11,7 @@ veb_reg_generator(
   scale = "estimate",
   init = c("ridge", "zero"),
   ridge = 0.05,
-  maxiter = 100L,
+  maxiter = NULL,
   tol = 1e-07,
   ...
 )
@@ -42,7 +42,8 @@ when \code{fix_g = TRUE}, where \code{g_init} specifies the prior).}
 \code{0.05}).}
 
 \item{maxiter}{Maximum number of variational EM iterations (a positive
-integer, default \code{100L}).}
+integer). The default \code{NULL} uses 1000 for \code{"scale_exponential"}, whose
+mixture weights converge slowly, and 100 for the other prior families.}
 
 \item{tol}{Relative convergence tolerance (default \code{1e-7}).}
 

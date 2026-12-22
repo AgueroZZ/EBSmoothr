@@ -64,7 +64,6 @@
 .binary_markov_transition <- function(flip_prob, pi1) {
   p01 <- flip_prob / (2 * (1 - pi1))
   p10 <- flip_prob / (2 * pi1)
-  # unnamed: indexing a matrix with dimnames is much slower inside the recursions
   matrix(c(1 - p01, p01, p10, 1 - p10), nrow = 2L, byrow = TRUE)
 }
 
@@ -95,40 +94,17 @@
        E = exp(log_emission - log_max))
 }
 
-# Scaled forward pass. `alpha` holds filtered probabilities P(theta_i | x_1..i).
-.binary_markov_scaled_forward <- function(em, P, init) {
-  E <- em$E
-  n <- nrow(E)
-  alpha <- matrix(0, n, 2L)
-  scale <- numeric(n)
-  a <- init * E[1L, ]
-  scale[1L] <- sum(a)
-  alpha[1L, ] <- a / scale[1L]
-  if (n > 1L) {
-    for (i in 2:n) {
-      a1 <- alpha[i - 1L, 1L]
-      a2 <- alpha[i - 1L, 2L]
-      a <- c(a1 * P[1L, 1L] + a2 * P[2L, 1L], a1 * P[1L, 2L] + a2 * P[2L, 2L]) * E[i, ]
-      scale[i] <- sum(a)
-      alpha[i, ] <- a / scale[i]
-    }
-  }
-  list(alpha = alpha, scale = scale,
-       log_likelihood = sum(log(scale)) + sum(em$log_max))
+# The recursions below run in native code (ebs_bm_* in src/solvers.cpp).
+# Scaled forward pass. `alpha` holds filtered probabilities P(theta_i | x_1..i);
+# with `full = FALSE` only the log-likelihood is returned.
+.binary_markov_scaled_forward <- function(em, P, init, full = TRUE) {
+  out <- .Call("ebs_bm_forward", em$E, P, init, full, PACKAGE = "EBSmoothr")
+  out$log_likelihood <- out$log_scale + sum(em$log_max)
+  out
 }
 
 .binary_markov_scaled_backward <- function(em, P, scale) {
-  E <- em$E
-  n <- nrow(E)
-  beta <- matrix(1, n, 2L)
-  if (n > 1L) {
-    for (i in (n - 1L):1L) {
-      e <- E[i + 1L, ] * beta[i + 1L, ]
-      beta[i, ] <- c(P[1L, 1L] * e[1L] + P[1L, 2L] * e[2L],
-                     P[2L, 1L] * e[1L] + P[2L, 2L] * e[2L]) / scale[i + 1L]
-    }
-  }
-  beta
+  .Call("ebs_bm_backward", em$E, P, scale, PACKAGE = "EBSmoothr")
 }
 
 # flip_prob = 0: only the two constant sequences have prior mass. The scaled
@@ -148,7 +124,7 @@
 .binary_markov_log_likelihood <- function(em, flip_prob, pi1) {
   if (flip_prob <= 0) return(.binary_markov_constant_fit(em, pi1)$log_likelihood)
   .binary_markov_scaled_forward(em, .binary_markov_transition(flip_prob, pi1),
-                                c(1 - pi1, pi1))$log_likelihood
+                                c(1 - pi1, pi1), full = FALSE)$log_likelihood
 }
 
 .binary_markov_pair_probabilities <- function(em, P, alpha, beta, scale) {
@@ -172,27 +148,7 @@
 }
 
 .binary_markov_viterbi_general <- function(log_emission, P, init) {
-  n <- nrow(log_emission)
-  log_P <- log(P)
-  delta <- matrix(-Inf, n, 2L)
-  back <- matrix(1L, n, 2L)
-  delta[1L, ] <- log(init) + log_emission[1L, ]
-  if (n > 1L) {
-    for (i in 2:n) {
-      for (state in 1:2) {
-        candidate <- delta[i - 1L, ] + log_P[, state]
-        best <- which.max(candidate)
-        delta[i, state] <- candidate[best] + log_emission[i, state]
-        back[i, state] <- best
-      }
-    }
-  }
-  path <- integer(n)
-  path[n] <- which.max(delta[n, ])
-  if (n > 1L) {
-    for (i in (n - 1L):1L) path[i] <- back[i + 1L, path[i + 1L]]
-  }
-  as.integer(path - 1L)
+  .Call("ebs_bm_viterbi", log_emission, log(P), log(init), PACKAGE = "EBSmoothr")
 }
 
 # Forward-filtering backward-sampling, vectorized over draws.

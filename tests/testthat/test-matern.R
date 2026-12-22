@@ -293,3 +293,42 @@ test_that("exact Matern quadratic forms do not cancel for tiny s or large offset
   expect_equal(b$fitted_g$beta - 1e6, a$fitted_g$beta, tolerance = 1e-6)
   expect_error(ebnm_Matern_generator(locations = 0.5)(2, 1), "two distinct")
 })
+
+test_that("the posterior precision on Q's pattern equals the generic sparse sum", {
+  add <- EBSmoothr:::.add_spd_same_pattern
+  generic <- function(Q, M) Matrix::forceSymmetric(Matrix::Matrix(Q + M, sparse = TRUE))
+  set.seed(1)
+  t1 <- sort(runif(25))
+  loc2 <- cbind(runif(40), runif(40))
+  cases <- list(
+    list(st = Matern_setup(t1, alpha = 1)),
+    list(st = Matern_setup(t1, alpha = 2)),
+    list(st = Matern_setup(t1, alpha = 3)),
+    list(st = Matern_setup(c(t1, t1[1:5]), alpha = 2)),
+    list(st = Matern_setup(loc2, alpha = 2))
+  )
+  for (case in cases) {
+    st <- case$st
+    A <- st$A
+    Q <- EBSmoothr:::.matern_fem_precision(st$spde_template, kappa = 5, tau = 0.3)
+    M <- EBSmoothr:::.exact_matern_data_stats(rnorm(nrow(A)), runif(nrow(A), 0.1, 1), A)$AtWA
+    Q0 <- Q@x + 0
+    S <- add(Q, M)
+    expect_s4_class(S, "dsCMatrix")
+    expect_identical(as.matrix(S), as.matrix(generic(Q, M)))
+    ## Neither the input nor a factorization cached on it leaks into the sum.
+    expect_identical(Q@x, Q0)
+    invisible(Matrix::Cholesky(Q))
+    S <- add(Q, M)
+    expect_length(S@factors, 0L)
+    expect_equal(as.numeric(EBSmoothr:::.factorize_spd(S)$logdet),
+                 as.numeric(determinant(as.matrix(Q) + as.matrix(M))$modulus), tolerance = 1e-10)
+  }
+
+  ## Entries of M outside Q's pattern, or the other triangle: generic sum.
+  Q <- Matrix::forceSymmetric(Matrix::sparseMatrix(i = 1:4, j = 1:4, x = 2), uplo = "U")
+  Q <- as(Q, "CsparseMatrix")
+  M <- Matrix::sparseMatrix(i = c(1, 1, 2), j = c(1, 3, 2), x = c(1, 0.5, 1), dims = c(4, 4), symmetric = TRUE)
+  expect_equal(as.matrix(add(Q, M)), as.matrix(Q) + as.matrix(M))
+  expect_equal(as.matrix(add(M + Q, Matrix::t(M))), as.matrix(Q) + 2 * as.matrix(M))
+})

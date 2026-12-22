@@ -163,7 +163,7 @@ test_that("krige_GP and krige_flash work accurately with Matern nugget and flash
       init_fn = init_fn,
       verbose = 0
     ) |>
-    flashier::flash_backfit(maxiter = 50, verbose = 0)
+    flashier::flash_backfit(maxiter = 200, verbose = 0)
 
   expect_true(is.finite(fl$elbo))
   expect_lte(max(unlist(fl$flash_fit$KL)), 1e-7)

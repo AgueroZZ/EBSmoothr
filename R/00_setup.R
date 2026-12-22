@@ -376,6 +376,35 @@ dummy <- function() {
   invisible(NULL)
 }
 
+# Q + M for sparse symmetric matrices whose pattern does not change between
+# hyperparameter evaluations (Matern Q plus A' W A). When every stored entry of
+# M is also stored in Q, only Q's x-slot is updated; this gives the same values
+# as the generic sum without its class and structure checks, which dominated
+# small fits. Other inputs (e.g. a 2-d mesh whose stiffness entries vanish on
+# right angles) use the generic sum.
+.add_spd_same_pattern <- function(Q, M) {
+  if (inherits(Q, "dsCMatrix") && inherits(M, "dsCMatrix") &&
+      identical(Q@Dim, M@Dim) && identical(Q@uplo, M@uplo)) {
+    if (identical(Q@p, M@p) && identical(Q@i, M@i)) {
+      idx <- seq_along(M@x)
+    } else {
+      # Entry (i, j) as one number; double, since n^2 can exceed the integer range.
+      n <- as.numeric(Q@Dim[1L])
+      entry_key <- function(S) S@i + n * rep.int(seq_len(n) - 1, diff(S@p))
+      idx <- match(entry_key(M), entry_key(Q))
+    }
+    if (!anyNA(idx)) {
+      x <- Q@x
+      x[idx] <- x[idx] + M@x
+      Q@x <- x
+      # Drop any cached factorization of the original Q.
+      Q@factors <- list()
+      return(Q)
+    }
+  }
+  Matrix::forceSymmetric(Matrix::Matrix(Q + M, sparse = TRUE))
+}
+
 .factorize_spd <- function(Q, perm = TRUE) {
   if (inherits(Q, "ebsmooth_spd_factor")) {
     return(Q)

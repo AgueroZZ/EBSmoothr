@@ -224,6 +224,12 @@
 }
 
 ## Validate the numeric controls of veb_reg() / veb_reg_generator().
+## Default cap on variational EM iterations. The weights of a fine grid of
+## exponentials need several hundred iterations; the other families rarely reach 100.
+.veb_default_maxiter <- function(prior_family) {
+  if (identical(prior_family, "scale_exponential")) 1000L else 100L
+}
+
 .veb_check_controls <- function(maxiter, tol, ridge) {
   if (!is.numeric(maxiter) || length(maxiter) != 1L || !is.finite(maxiter) || maxiter < 1) {
     stop("`maxiter` must be a positive integer.", call. = FALSE)
@@ -1011,6 +1017,20 @@
        comp = list(w = st$Pr, m = st$Mc, v = st$Vc))
 }
 
+## Variational EM iterations of the exponential families (native code; see
+## ebs_exp_vem in src/solvers.cpp). `w` holds the point-mass weight followed by
+## the weights of the exponentials with scales `grid`. Returns the coordinate
+## posteriors (means `mu`, variances `va`, component weights `Pr`, partial
+## residual estimates `zl`, component moments `Hm`, `Vm` in units of s_tilde), the
+## fitted `w` and `grid`, the final ELBO `bound`, its `trace` and `converged`.
+.veb_exp_vem <- function(G_act, a_act, b_act, x_obs, w_obs, Phi_obs, c0, mu0, w, grid,
+                         fix_g, est_scale, point_exp, scale_min, maxiter, tol, conv) {
+  if (!is.double(Phi_obs)) storage.mode(Phi_obs) <- "double"
+  .Call("ebs_exp_vem", G_act, a_act, b_act, Phi_obs, w_obs, x_obs, c0, as.numeric(mu0),
+        as.numeric(w), as.numeric(grid), fix_g, est_scale, point_exp, scale_min,
+        as.integer(maxiter), tol, conv, PACKAGE = "EBSmoothr")
+}
+
 ## Exact Variational EM for point_exponential and scale_exponential
 .veb_fit_exp_family <- function(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act,
                                 c0, ll_mode, family, mode, scale, g_init, g_norm,
@@ -1056,144 +1076,17 @@
       }
     }
 
-    log_sqrt_2pi <- 0.5 * log(2 * pi)
-    log_s_tilde <- log(s_tilde)
-    s_tilde2 <- s_tilde^2
-    G_cols <- lapply(seq_len(k), function(j) G_act[, j])
-    fwd_seq <- seq_len(k)
-    rev_seq <- rev(fwd_seq)
-
-    mu_act <- mu0
-    r_g <- b_act - as.vector(G_act %*% mu_act)
-    va_v <- numeric(k); q0_v <- numeric(k); zl_v <- numeric(k); nkl_v <- numeric(k)
-    h1_v <- numeric(k); v1_v <- numeric(k)
-    trace <- numeric(eff_maxiter)
-    n_tr <- 0L
-    g_changed <- FALSE
-    bound <- -Inf
-
-    for (it in seq_len(eff_maxiter)) {
-      mu_prev <- mu_act
-      ord_j <- if (it %% 2L == 1L) fwd_seq else rev_seq
-      log_pi0 <- if (pi0 > 0) log(pi0) else -Inf
-      log_1mp <- if (pi0 < 1) log1p(-pi0) else -Inf
-      log_tau <- log(tau)
-      inv_tau <- 1 / tau
-      for (j in ord_j) {
-        mu_old <- mu_act[j]; z_j <- mu_old + r_g[j] / a_act[j]
-        s_j <- s_tilde[j]; s_j2 <- s_tilde2[j]; log_sj <- log_s_tilde[j]
-        z_std <- z_j / s_j
-        base_ll <- -log_sqrt_2pi - 0.5 * z_std * z_std
-        r_val <- s_j * inv_tau
-        tt <- r_val - z_std
-        if (tt < 5) {
-          lp <- stats::pnorm(tt, lower.tail = FALSE, log.p = TRUE)
-          lr <- lp + log_sqrt_2pi + 0.5 * tt * tt
-          lam <- exp(-lr)
-          h1 <- lam - tt
-          v1 <- 1 - lam * h1
-          if (v1 < 0) v1 <- 0
-          ll_exp <- 0.5 * (r_val - 2 * z_std) * r_val + lp - log_tau
-        } else {
-          cf <- 0
-          for (kk in 30L:2L) cf <- kk / (tt + cf)
-          h1 <- 1 / (tt + cf)
-          v1 <- h1 * (cf - h1)
-          if (v1 < 0) v1 <- 0
-          ll_exp <- base_ll - log(tt + h1) - log_tau
-        }
-        lw0 <- log_pi0 + base_ll - log_sj
-        lw1 <- log_1mp + ll_exp
-        mx <- if (lw0 >= lw1) lw0 else lw1
-        logm <- mx + log(exp(lw0 - mx) + exp(lw1 - mx))
-        p1 <- exp(lw1 - logm); q0 <- 1 - p1
-        pm_j <- p1 * s_j * h1
-        ## Cancellation-free total variance: s_j^2 * (p1 * v1 + p1 * q0 * h1^2)
-        pv_j <- s_j2 * p1 * (v1 + q0 * (h1 * h1))
-        nkl_v[j] <- logm + log_sqrt_2pi + log_sj + 0.5 * ((z_j - pm_j)^2 + pv_j) / s_j2
-        if (pm_j != mu_old) {
-          r_g <- r_g - G_cols[[j]] * (pm_j - mu_old)
-          mu_act[j] <- pm_j
-        }
-        va_v[j] <- pv_j; q0_v[j] <- q0; zl_v[j] <- z_j; h1_v[j] <- h1; v1_v[j] <- v1
-      }
-      ## Refresh r_g periodically to avoid drift and evaluate exact data term
-      r_g <- b_act - as.vector(G_act %*% mu_act)
-      fit_obs <- as.vector(Phi_obs_act %*% mu_act)
-      bound <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
-      g_changed <- FALSE
-      if (!fix_g) {
-        pi0_old <- pi0; tau_old <- tau
-        pi0 <- min(max(mean(q0_v), 1e-8), 1 - 1e-8)
-        s1 <- sum(1 - q0_v)
-        if (!scale_fixed && s1 > 1e-12) {
-          tau <- max(sum(mu_act) / s1, tau_min)
-        }
-        g_changed <- (pi0 != pi0_old) || (tau != tau_old)
-        if (g_changed) {
-          adj <- q0_v * log(pi0 / pi0_old) +
-            (1 - q0_v) * log((1 - pi0) / (1 - pi0_old)) -
-            (1 - q0_v) * log(tau / tau_old) - mu_act * (1 / tau - 1 / tau_old)
-          bound <- bound + sum(adj)
-        }
-      }
-      n_tr <- it
-      trace[it] <- bound
-      if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
-          max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) {
-        conv <- TRUE
-        break
-      }
-    }
-    trace <- trace[seq_len(n_tr)]
-
-    if (!fix_g && g_changed) {
-      log_pi0 <- if (pi0 > 0) log(pi0) else -Inf
-      log_1mp <- if (pi0 < 1) log1p(-pi0) else -Inf
-      log_tau <- log(tau)
-      inv_tau <- 1 / tau
-      for (j in fwd_seq) {
-        mu_old <- mu_act[j]; z_j <- mu_old + r_g[j] / a_act[j]
-        s_j <- s_tilde[j]; s_j2 <- s_tilde2[j]; log_sj <- log_s_tilde[j]
-        z_std <- z_j / s_j
-        base_ll <- -log_sqrt_2pi - 0.5 * z_std * z_std
-        r_val <- s_j * inv_tau
-        tt <- r_val - z_std
-        if (tt < 5) {
-          lp <- stats::pnorm(tt, lower.tail = FALSE, log.p = TRUE)
-          lr <- lp + log_sqrt_2pi + 0.5 * tt * tt
-          lam <- exp(-lr)
-          h1 <- lam - tt
-          v1 <- 1 - lam * h1
-          if (v1 < 0) v1 <- 0
-          ll_exp <- 0.5 * (r_val - 2 * z_std) * r_val + lp - log_tau
-        } else {
-          cf <- 0
-          for (kk in 30L:2L) cf <- kk / (tt + cf)
-          h1 <- 1 / (tt + cf)
-          v1 <- h1 * (cf - h1)
-          if (v1 < 0) v1 <- 0
-          ll_exp <- base_ll - log(tt + h1) - log_tau
-        }
-        lw0 <- log_pi0 + base_ll - log_sj
-        lw1 <- log_1mp + ll_exp
-        mx <- if (lw0 >= lw1) lw0 else lw1
-        logm <- mx + log(exp(lw0 - mx) + exp(lw1 - mx))
-        p1 <- exp(lw1 - logm); q0 <- 1 - p1
-        pm_j <- p1 * s_j * h1
-        pv_j <- s_j2 * p1 * (v1 + q0 * (h1 * h1))
-        nkl_v[j] <- logm + log_sqrt_2pi + log_sj + 0.5 * ((z_j - pm_j)^2 + pv_j) / s_j2
-        if (pm_j != mu_old) {
-          r_g <- r_g - G_cols[[j]] * (pm_j - mu_old)
-          mu_act[j] <- pm_j
-        }
-        va_v[j] <- pv_j; q0_v[j] <- q0; zl_v[j] <- z_j; h1_v[j] <- h1; v1_v[j] <- v1
-      }
-      fit_obs <- as.vector(Phi_obs_act %*% mu_act)
-      bound <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
-      trace[length(trace)] <- bound
-    }
-    st <- list(va = va_v, q0 = q0_v, zl = zl_v, h1 = h1_v, v1 = v1_v)
+    em <- .veb_exp_vem(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act, c0, mu0,
+                       w = c(pi0, 1 - pi0), grid = tau, fix_g = fix_g,
+                       est_scale = !fix_g && !scale_fixed, point_exp = TRUE,
+                       scale_min = tau_min, maxiter = eff_maxiter, tol = tol, conv = conv)
+    mu_act <- em$mu
+    pi0 <- em$w[1L]
+    tau <- em$grid
+    bound <- em$bound
+    trace <- em$trace
+    conv <- em$converged
+    st <- list(va = em$va, q0 = em$Pr[, 1L], zl = em$zl, h1 = em$Hm[, 1L], v1 = em$Vm[, 1L])
 
     if (!fix_g && ll_mode >= bound) {
       g_out <- .expmix_g(c(1, 0), tau, mode)
@@ -1257,69 +1150,15 @@
                 sampler_act = if (need_sampler) function(ns) matrix(mode, ns, k) else NULL))
   }
 
-  estep_se <- function(mu_v, w_v, ord_j = seq_len(k)) {
-    log_w <- ifelse(w_v > 0, log(w_v), -Inf)
-    r_g <- b_act - as.vector(G_act %*% mu_v)
-    va_v <- numeric(k); zl_v <- numeric(k); nkl_v <- numeric(k)
-    Pr <- matrix(0, k, L); Hm <- matrix(0, k, L - 1L); Vm <- matrix(0, k, L - 1L)
-    for (j in ord_j) {
-      mu_old <- mu_v[j]; z_j <- mu_old + r_g[j] / a_act[j]; s_j <- s_tilde[j]
-      cmp <- .expmix_components(z_j, s_j, mode = 0, scale = grid)
-      lw <- log_w + as.numeric(cmp$ll[1L, ])
-      mx <- max(lw); logm <- mx + log(sum(exp(lw - mx)))
-      phi <- exp(lw - logm)
-      h_vec <- as.numeric(cmp$h[1L, ]); v_vec <- as.numeric(cmp$v[1L, ])
-      hbar <- sum(phi[-1L] * h_vec)
-      pm_j <- s_j * hbar
-      ## Cancellation-free total variance: E[Var(Z|l)] + Var(E[Z|l])
-      vz <- sum(phi[-1L] * v_vec) + phi[1L] * (hbar^2) + sum(phi[-1L] * ((h_vec - hbar)^2))
-      pv_j <- (s_j^2) * vz
-      nkl_v[j] <- logm + 0.5 * (log(2 * pi * s_j^2) + ((z_j - pm_j)^2 + pv_j) / (s_j^2))
-      if (pm_j != mu_old) {
-        r_g <- r_g - G_act[, j] * (pm_j - mu_old)
-        mu_v[j] <- pm_j
-      }
-      va_v[j] <- pv_j; Pr[j, ] <- phi; zl_v[j] <- z_j; Hm[j, ] <- h_vec; Vm[j, ] <- v_vec
-    }
-    fit_obs <- as.vector(Phi_obs_act %*% mu_v)
-    bnd <- c0 - 0.5 * (sum(w_obs * (x_obs_star - fit_obs)^2) + sum(a_act * va_v)) + sum(nkl_v)
-    list(mu = mu_v, va = va_v, Pr = Pr, zl = zl_v, Hm = Hm, Vm = Vm,
-         neg_kl = nkl_v, bound = bnd)
-  }
-
-  mu_act <- mu0
-  trace <- numeric(0)
-  g_changed <- FALSE
-  st <- NULL
-
-  for (it in seq_len(eff_maxiter)) {
-    mu_prev <- mu_act
-    ord_j <- if (it %% 2L == 1L) seq_len(k) else rev(seq_len(k))
-    st <- estep_se(mu_act, w, ord_j)
-    mu_act <- st$mu
-    bound <- st$bound
-    g_changed <- FALSE
-    if (!fix_g) {
-      w_old <- w
-      w <- pmax(colMeans(st$Pr), 1e-15)
-      w <- w / sum(w)
-      g_changed <- max(abs(w - w_old)) > 0
-      if (g_changed) bound <- bound + .veb_weight_adj(st$Pr, w, w_old)
-    }
-    trace <- c(trace, bound)
-    if (it > 1L && abs(bound - trace[it - 1L]) < tol * (1 + abs(bound)) &&
-        max(abs(mu_act - mu_prev)) <= tol * max(max(abs(mu_act)), max(s_tilde))) {
-      conv <- TRUE
-      break
-    }
-  }
-
-  if (!fix_g && g_changed) {
-    st <- estep_se(mu_act, w, seq_len(k))
-    mu_act <- st$mu
-    bound <- st$bound
-    trace[length(trace)] <- bound
-  }
+  st <- .veb_exp_vem(G_act, a_act, b_act, x_obs_star, w_obs, Phi_obs_act, c0, mu0,
+                     w = w, grid = grid, fix_g = fix_g, est_scale = FALSE,
+                     point_exp = FALSE, scale_min = tau_min, maxiter = eff_maxiter,
+                     tol = tol, conv = conv)
+  mu_act <- st$mu
+  w <- st$w
+  bound <- st$bound
+  trace <- st$trace
+  conv <- st$converged
 
   if (!fix_g && ll_mode >= bound) {
     w_zero <- c(1, rep(0, length(grid)))
@@ -1411,7 +1250,8 @@
 #' @param ridge Relative ridge penalty used when `init = "ridge"` (default
 #'   `0.05`).
 #' @param maxiter Maximum number of variational EM iterations (a positive
-#'   integer, default `100L`).
+#'   integer). The default `NULL` uses 1000 for `"scale_exponential"`, whose
+#'   mixture weights converge slowly, and 100 for the other prior families.
 #' @param tol Relative convergence tolerance (default `1e-7`).
 #' @param ... Additional arguments passed to [ebnm::ebnm()] or
 #'   [ebnm_scale_exponential()] on orthogonal designs (diagonal observed Gram
@@ -1480,7 +1320,7 @@ veb_reg <- function(x,
                     output = ebnm::ebnm_output_default(),
                     init = c("ridge", "zero"),
                     ridge = 0.05,
-                    maxiter = 100L,
+                    maxiter = NULL,
                     tol = 1e-7,
                     ...) {
   init <- match.arg(init)
@@ -1492,6 +1332,7 @@ veb_reg <- function(x,
          call. = FALSE)
   }
   if (inherits(g_init, "ebnm")) g_init <- g_init$fitted_g
+  if (is.null(maxiter)) maxiter <- .veb_default_maxiter(prior_family)
   .veb_check_controls(maxiter, tol, ridge)
   if (inherits(Phi, "Matrix")) Phi <- as.matrix(Phi)
   if (!is.matrix(Phi) || !is.numeric(Phi) || nrow(Phi) < 1L || ncol(Phi) < 1L || any(!is.finite(Phi))) {
@@ -1774,7 +1615,7 @@ veb_reg_generator <- function(Phi,
                               scale = "estimate",
                               init = c("ridge", "zero"),
                               ridge = 0.05,
-                              maxiter = 100L,
+                              maxiter = NULL,
                               tol = 1e-7,
                               ...) {
   init <- match.arg(init)
@@ -1785,6 +1626,7 @@ veb_reg_generator <- function(Phi,
   if (!is.matrix(Phi) || !is.numeric(Phi) || nrow(Phi) < 1L || ncol(Phi) < 1L || any(!is.finite(Phi))) {
     stop("`Phi` must be a non-empty finite numeric matrix.", call. = FALSE)
   }
+  if (is.null(maxiter)) maxiter <- .veb_default_maxiter(prior_family)
   .veb_check_controls(maxiter, tol, ridge)
   T_n <- nrow(Phi)
   force(prior_family); force(mode); force(scale)

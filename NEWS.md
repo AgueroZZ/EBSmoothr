@@ -1,3 +1,53 @@
+# EBSmoothr 0.6.5
+
+## New features
+
+- `ebnm_Matern_generator(nugget = )` adds an independent white-noise (nugget)
+  component to the Matern prior (`link = "identity"`, exact backend): `TRUE`
+  estimates its standard deviation by empirical Bayes together with the Matern
+  parameters, and a number fixes it. `Matern()` has a `nugget` field, fits
+  return the smooth part in `posterior_smooth`, and `krige_GP()` and
+  `krige_flash()` predict the smooth part.
+- `ebnm_group_generator()` combines independent solvers for grouped
+  observations, one prior per group.
+
+## Changed default
+
+- `veb_reg()` and the B-spline solvers with `"scale_exponential"` priors now
+  allow 1000 variational EM iterations instead of 100 (`maxiter = NULL`, which
+  keeps 100 for the other families). At 100 most fits stopped before
+  converging, so these fits change slightly and reach a higher ELBO.
+
+## Faster solvers
+
+The inner loops of three solvers now run in C++ (`src/solvers.cpp`).
+
+- One-dimensional exact Matern fits, with known, learned or nugget noise and
+  inside `"fisher_pql"`: banded Cholesky factorizations, an analytic gradient
+  for the optimizer, and posterior variances from a selected inverse, so that
+  time grows linearly in the number of locations. At a given prior the results
+  are the same up to rounding. The optimizer takes other steps, so estimated
+  hyperparameters can differ within its tolerance, and by more where the
+  likelihood is flat (e.g. a range far below the spacing of the locations) or has
+  several local optima. `options(EBSmoothr.matern_native = FALSE)` selects the
+  sparse solver used before.
+- `veb_reg()` with `"point_exponential"` and `"scale_exponential"` priors, and
+  so the B-spline solvers: same updates and stopping rule, same fits up to
+  rounding.
+- `ebnm_binary_markov()`: forward, backward and Viterbi recursions.
+
+The sparse Matern solver (two dimensions) forms the posterior precision
+`Q + A'WA` on the fixed sparsity pattern of `Q` instead of through a generic
+sparse sum and `Matrix::Matrix()`; its fits are unchanged.
+
+# EBSmoothr 0.6.4
+
+- New `ebnm_bspline_unimodal()` and `ebnm_bspline_unimodal_generator()`: smooth
+  non-negative unimodal curves on the full step dictionary, which spans the
+  whole cone of unimodal non-negative B-spline coefficients. The mode split is
+  chosen by empirical Bayes (`mode_prior = "eb"`) or under a uniform prior.
+- `veb_reg()`: faster coordinate updates for `"point_exponential"` priors.
+
 # EBSmoothr 0.6.3
 
 Bug-fix release. Cold-start fits of the default B-spline solvers

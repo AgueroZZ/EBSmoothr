@@ -58,7 +58,7 @@
     data_stats <- .exact_matern_data_stats(x = x, s = s, A = A)
   }
 
-  Q_post <- Matrix::forceSymmetric(Matrix::Matrix(Q + data_stats$AtWA, sparse = TRUE))
+  Q_post <- .add_spd_same_pattern(Q, data_stats$AtWA)
   Q_post_factor <- .factorize_spd(Q_post)
 
   solve_post <- function(rhs) as.numeric(.solve_spd_factor(Q_post_factor, rhs))
@@ -167,6 +167,73 @@
   )
 }
 
+# ---- internal: native banded evaluation (1-d) ----
+
+# Same objective as .exact_matern_profile_objective() (beta0 = NULL) or
+# .exact_matern_fixed_objective(), from banded factorizations in native code.
+# `gradient` has the derivatives with respect to log_range, log_sigma, a
+# variance added to every s_i^2 (nugget_var) and the log of a common factor of
+# s (log_noise).
+.exact_matern_band_eval <- function(band, x, s, log_range, log_sigma, beta0 = NULL, posterior = FALSE) {
+  if (any(!is.finite(c(log_range, log_sigma)))) stop("All Matern hyperparameters must be finite.")
+  range <- exp(log_range)
+  sigma <- exp(log_sigma)
+  if (!is.finite(range) || range <= 0) stop("Matern range must be positive.")
+  if (!is.finite(sigma) || sigma <= 0) stop("Matern sigma must be positive.")
+  ts <- .matern_tau_from_range_sigma(range = range, sigma = sigma, alpha = band$alpha, d = band$d)
+  out <- .Call("ebs_matern_band", ts$kappa, ts$tau, ts$nu, band$binom, band$G, band$p, band$i, band$x,
+               as.numeric(x), as.numeric(s), if (is.null(beta0)) NULL else as.numeric(beta0),
+               posterior, PACKAGE = "EBSmoothr")
+  if (is.null(out) || !is.finite(out$log_marginal)) {
+    stop("A Matern precision matrix is not numerically positive definite at these hyperparameters.")
+  }
+  out$ts <- ts
+  out
+}
+
+.exact_matern_band_objective <- function(band, x, s, log_range, log_sigma, beta0 = NULL) {
+  out <- .exact_matern_band_eval(band, x, s, log_range, log_sigma, beta0)
+  list(
+    log_marginal = out$log_marginal,
+    fitted_beta = if (is.null(beta0)) out$beta else beta0,
+    gradient = c(log_range = out$grad[1L], log_sigma = out$grad[2L],
+                 nugget_var = out$grad[3L], log_noise = out$grad[4L]),
+    stats = list(
+      band = band, range = exp(log_range), sigma = exp(log_sigma),
+      kappa = out$ts$kappa, tau = out$ts$tau,
+      theta_log_range = as.numeric(log_range), theta_log_sigma = as.numeric(log_sigma)
+    )
+  )
+}
+
+# Functions to minimize for optim(): the negative log marginal likelihood
+# (1e100 where it cannot be evaluated) and, if `gradient` is given, its
+# gradient. optim() asks for both at the same point, which is evaluated once.
+.exact_matern_optim_functions <- function(eval_objective, gradient = NULL) {
+  last_par <- NULL
+  last <- NULL
+  at <- function(par) {
+    if (is.null(last_par) || !identical(par, last_par)) {
+      last <<- tryCatch(eval_objective(par), error = function(e) e)
+      last_par <<- par
+    }
+    last
+  }
+  list(
+    fn = function(par) {
+      objective <- at(par)
+      if (inherits(objective, "error")) return(1e100)
+      -objective$log_marginal
+    },
+    gr = if (is.null(gradient)) NULL else function(par) {
+      objective <- at(par)
+      out <- if (inherits(objective, "error")) NULL else tryCatch(-gradient(par, objective), error = function(e) NULL)
+      if (is.null(out) || any(!is.finite(out))) return(0 * par)
+      out[names(par)]
+    }
+  )
+}
+
 # Exact Gaussian log marginal likelihood upper bound: Sigma >= diag(s^2) in Loewner order
 # implies loglik <= -n/2 log(2 pi) - sum(log(s)). Exceeding it signals a singular precision matrix.
 .exact_matern_loglik_upper_bound <- function(s) {
@@ -265,7 +332,8 @@
                                              eval_objective,
                                              failure_label,
                                              lower = NULL,
-                                             upper = NULL) {
+                                             upper = NULL,
+                                             safe_gradient = NULL) {
   has_lower <- !is.null(lower) && any(is.finite(lower[names(par0)]), na.rm = TRUE)
   has_upper <- !is.null(upper) && any(is.finite(upper[names(par0)]), na.rm = TRUE)
   bounded <- has_lower || has_upper
@@ -297,9 +365,10 @@
   for (method in methods) {
     opt <- tryCatch(
       if (identical(method, "L-BFGS-B")) {
-        optim(par = par0, fn = safe_objective, method = method, lower = lo, upper = hi)
+        optim(par = par0, fn = safe_objective, gr = safe_gradient, method = method, lower = lo, upper = hi)
       } else {
-        suppressWarnings(optim(par = par0, fn = function(par) safe_objective(clamp(par)), method = method))
+        suppressWarnings(optim(par = par0, fn = function(par) safe_objective(clamp(par)),
+                               gr = if (identical(method, "BFGS")) safe_gradient else NULL, method = method))
       },
       error = function(e) e
     )
@@ -351,7 +420,8 @@
                                                eval_objective,
                                                failure_label,
                                                lower = NULL,
-                                               upper = NULL) {
+                                               upper = NULL,
+                                               safe_gradient = NULL) {
   if (is.null(names(par0)) || any(names(par0) == "")) {
     stop("Internal error: Matern optimizer parameters must be named.")
   }
@@ -371,7 +441,10 @@
     eval_objective = function(par_free) eval_objective(expand_par(par_free)),
     failure_label = failure_label,
     lower = if (is.null(lower)) NULL else lower[intersect(names(lower), free_names)],
-    upper = if (is.null(upper)) NULL else upper[intersect(names(upper), free_names)]
+    upper = if (is.null(upper)) NULL else upper[intersect(names(upper), free_names)],
+    safe_gradient = if (is.null(safe_gradient)) NULL else {
+      function(par_free) safe_gradient(expand_par(par_free))[free_names]
+    }
   )
   opt_res$free_names <- free_names
   opt_res$fixed_names <- fixed_names
@@ -406,15 +479,34 @@
 
 .exact_matern_posterior_from_stats <- function(x, s, A, stats, beta0, log_marginal) {
   beta0 <- .check_single_numeric(beta0, "beta0")
-  w_prec_diag <- 1 / (s^2)
-  AtW <- Matrix::t(A) %*% Matrix::Diagonal(x = w_prec_diag)
-  b <- as.numeric(AtW %*% as.numeric(x - beta0))
-  Q_post_factor <- if (is.null(stats$Q_post_factor)) .factorize_spd(stats$Q_post) else stats$Q_post_factor
-  m_w <- as.numeric(.solve_spd_factor(Q_post_factor, b))
+  if (!is.null(stats$band)) {
+    post <- .exact_matern_band_eval(stats$band, x, s, stats$theta_log_range, stats$theta_log_sigma,
+                                    beta0 = beta0, posterior = TRUE)
+    m_w <- post$latent_mean
+    obs_mean <- post$obs_mean
+    obs_var <- post$obs_var
+    latent_var <- post$latent_var
+    # Only posterior samples need the sparse factor.
+    Q_post_factor <- NULL
+    posterior_factor <- function() {
+      if (is.null(Q_post_factor)) {
+        Q <- .matern_fem_precision(stats$band$fem, kappa = stats$kappa, tau = stats$tau)
+        Q_post_factor <<- .factorize_spd(.add_spd_same_pattern(Q, .exact_matern_data_stats(x, s, A)$AtWA))
+      }
+      Q_post_factor
+    }
+  } else {
+    w_prec_diag <- 1 / (s^2)
+    AtW <- Matrix::t(A) %*% Matrix::Diagonal(x = w_prec_diag)
+    b <- as.numeric(AtW %*% as.numeric(x - beta0))
+    Q_post_factor <- if (is.null(stats$Q_post_factor)) .factorize_spd(stats$Q_post) else stats$Q_post_factor
+    posterior_factor <- function() Q_post_factor
+    m_w <- as.numeric(.solve_spd_factor(Q_post_factor, b))
 
-  obs_mean <- as.numeric(beta0 + A %*% m_w)
-  obs_var <- pmax(.compute_diag_A_Qinv_At(A, Q_post_factor), 0)
-  latent_var <- pmax(.compute_diag_A_Qinv_At(Matrix::Diagonal(n = nrow(stats$Q_post)), Q_post_factor), 0)
+    obs_mean <- as.numeric(beta0 + A %*% m_w)
+    obs_var <- pmax(.compute_diag_A_Qinv_At(A, Q_post_factor), 0)
+    latent_var <- pmax(.compute_diag_A_Qinv_At(Matrix::Diagonal(n = nrow(stats$Q_post)), Q_post_factor), 0)
+  }
   latent_sd <- sqrt(latent_var)
 
   q025 <- stats::qnorm(0.025)
@@ -436,9 +528,7 @@
     log_marginal = as.numeric(log_marginal),
     fitted_g = Matern(theta = log(stats$range), sigma = stats$sigma, beta = beta0),
     fitted_beta = as.numeric(beta0),
-    Q = stats$Q,
-    Q_post = stats$Q_post,
-    Q_post_factor = Q_post_factor,
+    posterior_factor = posterior_factor,
     post_mean_latent = m_w,
     post_var_latent = latent_var,
     posterior = data.frame(
@@ -521,6 +611,13 @@
   )
 }
 
+# Derivative of the pure-nugget log marginal likelihood in the nugget variance
+# (the profiled intercept is stationary).
+.exact_matern_pure_nugget_gradient <- function(x, obj) {
+  w_eff <- 1 / obj$s_eff^2
+  -0.5 * sum(w_eff - (w_eff * (as.numeric(x) - obj$fitted_beta))^2)
+}
+
 .exact_matern_eval_with_nugget <- function(x,
                                            s,
                                            A,
@@ -532,7 +629,8 @@
                                            nugget_sd,
                                            beta_mode,
                                            beta_fixed = NULL,
-                                           data_stats_eff = NULL) {
+                                           data_stats_eff = NULL,
+                                           band = NULL) {
   if (any(!is.finite(c(log_range, sigma, nugget_sd)))) {
     stop("All Matern hyperparameters must be finite.")
   }
@@ -551,7 +649,12 @@
     return(obj)
   }
   s_eff <- sqrt(as.numeric(s)^2 + nugget_sd^2)
-  obj <- if (identical(beta_mode, "empirical_bayes")) {
+  obj <- if (!is.null(band) && beta_mode %in% c("empirical_bayes", "fixed")) {
+    .exact_matern_band_objective(
+      band, x = x, s = s_eff, log_range = log_range, log_sigma = log(sigma),
+      beta0 = if (identical(beta_mode, "fixed")) .check_single_numeric(beta_fixed, "beta0") else NULL
+    )
+  } else if (identical(beta_mode, "empirical_bayes")) {
     .exact_matern_profile_objective(
       x = as.numeric(x), s = s_eff, A = A, spde_template = spde_template,
       alpha = alpha, d = d, log_range = log_range, log_sigma = log(sigma),
@@ -603,6 +706,7 @@
     fix_params <- unique(c(fix_params, "range", "sigma", "nugget"))
   }
 
+  band <- .matern_band_setup(A, spde_template, alpha, d)
   eval_sn <- function(log_range, sigma, nugget_sd, data_stats_eff = NULL) {
     fn <- function() {
       .exact_matern_eval_with_nugget(
@@ -610,7 +714,7 @@
         alpha = alpha, d = d, log_range = log_range,
         sigma = sigma, nugget_sd = nugget_sd,
         beta_mode = beta_mode, beta_fixed = beta_fixed,
-        data_stats_eff = data_stats_eff
+        data_stats_eff = data_stats_eff, band = band
       )
     }
     if (suppress_warnings) suppressWarnings(fn()) else fn()
@@ -634,7 +738,7 @@
   if (nugget_is_fixed) {
     nug_fixed <- if (identical(nugget_mode, "fixed")) as.numeric(nugget_value) else as.numeric(nugget_init)
     s_eff <- sqrt(s^2 + nug_fixed^2)
-    data_stats_eff <- .exact_matern_data_stats(x = x, s = s_eff, A = A)
+    data_stats_eff <- if (is.null(band)) .exact_matern_data_stats(x = x, s = s_eff, A = A)
 
     if (sigma_is_fixed && !is.null(sigma_init_raw) && sigma_init_raw == 0) {
       obj_pn <- eval_sn(min(theta_init, log_range_max), 0, nug_fixed)
@@ -645,11 +749,9 @@
       eval_par <- function(par) {
         eval_sn(par[["log_range"]], exp(par[["log_sigma"]]), nug_fixed, data_stats_eff = data_stats_eff)
       }
-      safe_par <- function(par) {
-        obj <- tryCatch(eval_par(par), error = function(e) e)
-        if (inherits(obj, "error")) return(1e100)
-        -obj$log_marginal
-      }
+      optim_fns <- .exact_matern_optim_functions(
+        eval_par, if (!is.null(band)) function(par, obj) obj$gradient
+      )
       fixed_names <- .matern_fixed_log_param_names(fix_params)
       sig0 <- if (!is.null(sigma_init_raw) && sigma_init_raw > 0) sigma_init_raw else sigma_init
       par0 <- c(log_range = theta_init, log_sigma = log(sig0))
@@ -657,7 +759,8 @@
         .matern_optimize_or_eval_objective(
           par0 = start,
           fixed_names = fixed_names,
-          safe_objective = safe_par,
+          safe_objective = optim_fns$fn,
+          safe_gradient = optim_fns$gr,
           eval_objective = eval_par,
           failure_label = "Exact Matern (fixed nugget) optimization failed",
           upper = c(log_range = log_range_max)
@@ -697,11 +800,10 @@
     eval_par <- function(par) {
       eval_sn(par[["log_range"]], sig_fixed, sqrt(max(par[["nugget_var"]], 0)))
     }
-    safe_par <- function(par) {
-      obj <- tryCatch(eval_par(par), error = function(e) e)
-      if (inherits(obj, "error")) return(1e100)
-      -obj$log_marginal
-    }
+    optim_fns <- .exact_matern_optim_functions(eval_par, if (!is.null(band)) function(par, obj) {
+      if (!isTRUE(obj$pure_nugget)) return(obj$gradient)
+      c(log_range = 0, nugget_var = .exact_matern_pure_nugget_gradient(x, obj))
+    })
     if (!is.null(nugget_init)) {
       init_obj <- tryCatch(eval_par(c(log_range = min(theta_init, log_range_max), nugget_var = nugget_init^2)),
                            error = function(e) NULL)
@@ -714,7 +816,8 @@
       .matern_optimize_or_eval_objective(
         par0 = par0,
         fixed_names = fixed_names,
-        safe_objective = safe_par,
+        safe_objective = optim_fns$fn,
+        safe_gradient = optim_fns$gr,
         eval_objective = eval_par,
         failure_label = "Exact Matern (nugget) optimization failed",
         lower = c(log_range = -Inf, nugget_var = if (sig_fixed <= 0) 1e-16 else 0),
@@ -744,11 +847,24 @@
       u <- unpack_zeta(par)
       eval_sn(u$log_range, u$sigma, u$nugget_sd)
     }
-    safe_par <- function(par) {
-      obj <- tryCatch(eval_par(par), error = function(e) e)
-      if (inherits(obj, "error")) return(1e100)
-      -obj$log_marginal
-    }
+    # Chain rule from (log_sigma, nugget_var) to (log_sigma_tot, zeta). At the
+    # pure-nugget end the smooth part has no factorization, so its derivative is
+    # taken just inside.
+    optim_fns <- .exact_matern_optim_functions(eval_par, if (!is.null(band)) function(par, obj) {
+      zeta <- min(max(par[["zeta"]], 0), 1)
+      if (isTRUE(obj$pure_nugget)) {
+        zeta <- 1 - 1e-6
+        par[["zeta"]] <- zeta
+        obj <- eval_par(par)
+      }
+      g <- obj$gradient
+      var_tot <- exp(2 * par[["log_sigma_tot"]])
+      c(
+        log_range = g[["log_range"]],
+        log_sigma_tot = g[["log_sigma"]] + 2 * zeta * var_tot * g[["nugget_var"]],
+        zeta = var_tot * g[["nugget_var"]] - 0.5 * g[["log_sigma"]] / (1 - zeta)
+      )
+    })
 
     has_warm_nug <- !is.null(nugget_init) && !is.null(sigma_init_raw) &&
       is.finite(nugget_init) && is.finite(sigma_init_raw) &&
@@ -779,7 +895,8 @@
       .matern_optimize_or_eval_objective(
         par0 = start,
         fixed_names = fixed_names,
-        safe_objective = safe_par,
+        safe_objective = optim_fns$fn,
+        safe_gradient = optim_fns$gr,
         eval_objective = eval_par,
         failure_label = "Exact Matern (nugget) optimization failed",
         lower = c(log_range = -Inf, log_sigma_tot = -Inf, zeta = 0),
@@ -898,7 +1015,7 @@
     posterior_spatial_field <- state$posterior_spatial_field
     fitted_g <- Matern(theta = log(state$range), sigma = state$sigma, beta = beta_hat, nugget = nug_hat)
     posterior_sampler <- function(nsamp) {
-      samps_w <- .sample_spd_precision(state$Q_post_factor, state$post_mean_latent, nsamp)
+      samps_w <- .sample_spd_precision(state$posterior_factor(), state$post_mean_latent, nsamp)
       f_samps <- sweep(t(as.matrix(A %*% t(samps_w))), 2L, state$fitted_beta, `+`)
       if (nug_hat <= 0) {
         return(f_samps)
@@ -970,9 +1087,16 @@
   }
   if (isTRUE(fix_g)) fix_params <- unique(c(fix_params, "range", "sigma"))
   fixed_names <- .matern_fixed_log_param_names(fix_params)
-  data_stats <- .exact_matern_data_stats(x = as.numeric(x), s = as.numeric(s), A = A)
+  band <- .matern_band_setup(A, spde_template, alpha, d)
+  data_stats <- if (is.null(band)) .exact_matern_data_stats(x = as.numeric(x), s = as.numeric(s), A = A)
 
   raw_eval_objective <- function(par) {
+    if (!is.null(band) && beta_mode %in% c("empirical_bayes", "fixed")) {
+      return(.exact_matern_band_objective(
+        band, x = x, s = s, log_range = par[["log_range"]], log_sigma = par[["log_sigma"]],
+        beta0 = if (identical(beta_mode, "fixed")) .check_single_numeric(beta_fixed, "beta0") else NULL
+      ))
+    }
     if (identical(beta_mode, "empirical_bayes")) {
       .exact_matern_profile_objective(
         x = as.numeric(x), s = as.numeric(s), A = A, spde_template = spde_template,
@@ -994,17 +1118,16 @@
     if (suppress_warnings) suppressWarnings(raw_eval_objective(par)) else raw_eval_objective(par)
   }
 
-  safe_objective <- function(par) {
-    objective <- tryCatch(eval_objective(par), error = function(e) e)
-    if (inherits(objective, "error")) return(1e100)
-    -objective$log_marginal
-  }
+  optim_fns <- .exact_matern_optim_functions(
+    eval_objective, if (!is.null(band)) function(par, obj) obj$gradient
+  )
 
   par0 <- c(log_range = theta_init, log_sigma = log(sigma_init))
   run_opt <- function(start) .matern_optimize_or_eval_objective(
     par0 = start,
     fixed_names = fixed_names,
-    safe_objective = safe_objective,
+    safe_objective = optim_fns$fn,
+    safe_gradient = optim_fns$gr,
     eval_objective = eval_objective,
     failure_label = "Exact Matern optimization failed",
     upper = c(log_range = log_range_max)
@@ -1039,7 +1162,7 @@
   class(log_likelihood) <- "logLik"
 
   posterior_sampler <- function(nsamp) {
-    samps_w <- .sample_spd_precision(state$Q_post_factor, state$post_mean_latent, nsamp)
+    samps_w <- .sample_spd_precision(state$posterior_factor(), state$post_mean_latent, nsamp)
     obs_samps <- t(as.matrix(A %*% t(samps_w)))
     sweep(obs_samps, 2L, state$fitted_beta, `+`)
   }
@@ -1080,13 +1203,28 @@
   if (!is.null(noise_scale)) {
     noise_scale <- .exact_matern_unknown_noise_s(1, length(x), noise_scale)
   }
-  data_stats_unit <- .exact_matern_data_stats(
-    x = as.numeric(x),
-    s = if (is.null(noise_scale)) rep(1, length(x)) else noise_scale,
-    A = A
-  )
+  band <- .matern_band_setup(A, spde_template, alpha, d)
+  data_stats_unit <- if (is.null(band)) {
+    .exact_matern_data_stats(
+      x = as.numeric(x),
+      s = if (is.null(noise_scale)) rep(1, length(x)) else noise_scale,
+      A = A
+    )
+  }
 
   raw_eval_objective <- function(par) {
+    if (!is.null(band) && beta_mode %in% c("empirical_bayes", "fixed")) {
+      noise_sd <- exp(par[["log_noise"]])
+      if (!is.finite(noise_sd) || noise_sd <= 0) stop("The learned observation noise SD must be positive.")
+      s_eff <- .exact_matern_unknown_noise_s(noise_sd, length(x), noise_scale)
+      objective <- .exact_matern_band_objective(
+        band, x = x, s = s_eff, log_range = par[["log_range"]], log_sigma = par[["log_sigma"]],
+        beta0 = if (identical(beta_mode, "fixed")) .check_single_numeric(beta_fixed, "beta0") else NULL
+      )
+      objective$fitted_noise_sd <- as.numeric(noise_sd)
+      objective$s <- s_eff
+      return(objective)
+    }
     if (identical(beta_mode, "empirical_bayes")) {
       .exact_matern_profile_objective_unknown_noise(
         x = as.numeric(x), A = A, spde_template = spde_template, alpha = alpha, d = d,
@@ -1116,19 +1254,16 @@
     objective
   }
 
-  safe_objective <- function(par) {
-    objective <- tryCatch(eval_objective(par), error = function(e) e)
-    if (inherits(objective, "error")) return(1e100)
-    value <- -objective$log_marginal
-    if (!is.finite(value)) return(1e100)
-    value
-  }
+  optim_fns <- .exact_matern_optim_functions(
+    eval_objective, if (!is.null(band)) function(par, obj) obj$gradient
+  )
 
   par0 <- c(log_range = theta_init, log_sigma = log(sigma_init), log_noise = log(noise_sd_init))
   opt_res <- .matern_optimize_or_eval_objective(
     par0 = par0,
     fixed_names = fixed_names,
-    safe_objective = safe_objective,
+    safe_objective = optim_fns$fn,
+    safe_gradient = optim_fns$gr,
     eval_objective = eval_objective,
     failure_label = "Exact Matern learned-noise optimization failed",
     upper = c(log_range = log_range_max)
@@ -1150,7 +1285,7 @@
   class(log_likelihood) <- "logLik"
 
   posterior_sampler <- function(nsamp) {
-    samps_w <- .sample_spd_precision(state$Q_post_factor, state$post_mean_latent, nsamp)
+    samps_w <- .sample_spd_precision(state$posterior_factor(), state$post_mean_latent, nsamp)
     obs_samps <- t(as.matrix(A %*% t(samps_w)))
     sweep(obs_samps, 2L, state$fitted_beta, `+`)
   }

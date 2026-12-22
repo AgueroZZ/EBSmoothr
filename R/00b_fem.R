@@ -144,3 +144,46 @@
   Q@factors <- list()
   Q
 }
+
+# ---- internal: banded form of a 1-d FEM (native exact Gaussian solver) ----
+
+# In one dimension the mesh nodes are ordered, so every G_k, A' W A and hence
+# both precision matrices are banded. Lower band storage of G_0..G_alpha, one
+# matrix per column: entry (i, j), 0 <= i - j <= b, sits at (i - j) + j (b + 1),
+# zero-based. NULL when the band would not be narrow (then the sparse CHOLMOD
+# path is used).
+.matern_fem_band <- function(fem) {
+  U <- fem$U
+  m <- nrow(U)
+  j <- rep.int(seq_len(m) - 1L, diff(U@p))
+  lag <- abs(U@i - j)
+  b <- max(lag, 1L)
+  if (b > 2L * max(fem$alpha, 1L)) return(NULL)
+  # fem$x is aligned with the triplet order of U, which is its column order.
+  pos <- lag + pmin(U@i, j) * (b + 1L) + 1L
+  G <- vapply(fem$x, function(v) {
+    out <- numeric(m * (b + 1L))
+    out[pos] <- v
+    out
+  }, numeric(m * (b + 1L)))
+  attr(G, "bandwidth") <- as.integer(b)
+  G
+}
+
+# Everything the native solver needs apart from (x, s) and the hyperparameters,
+# or NULL when the problem is not a narrow-banded 1-d one. Setting
+# options(EBSmoothr.matern_native = FALSE) forces the sparse path (for checks).
+.matern_band_setup <- function(A, fem, alpha, d) {
+  if (d != 1L || !.is_matern_fem(fem) || isFALSE(getOption("EBSmoothr.matern_native", TRUE))) {
+    return(NULL)
+  }
+  G <- .matern_fem_band(fem)
+  if (is.null(G)) return(NULL)
+  At <- Matrix::t(as(as(A, "generalMatrix"), "CsparseMatrix"))
+  # Observations must only link nodes inside the band (row indices are sorted).
+  n_row <- diff(At@p)
+  has <- which(n_row > 0L)
+  if (any(At@i[At@p[has + 1L]] - At@i[At@p[has] + 1L] > attr(G, "bandwidth"))) return(NULL)
+  list(G = G, binom = as.numeric(fem$binom), p = At@p, i = At@i, x = At@x,
+       A = A, fem = fem, alpha = alpha, d = d)
+}
